@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.env
+*.log
+.git/
+.idea/
+.vscode/
+.DS_Store
+._*
+*.tmp
+*.bak
+venv/
+.venv/
