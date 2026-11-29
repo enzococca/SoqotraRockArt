@@ -64,6 +64,9 @@ logging.basicConfig(
     level=logging.INFO,
 )
 log = logging.getLogger('soqotra-bot')
+# httpx logs full request URLs, which contain the bot token
+logging.getLogger('httpx').setLevel(logging.WARNING)
+logging.getLogger('httpcore').setLevel(logging.WARNING)
 
 # Conversation states
 ASK_PHOTO, ASK_LOCATION, ASK_SITE, ASK_MOTIF, ASK_TYPE, CONFIRM = range(6)
