@@ -21,6 +21,11 @@ class Config:
     if SQLALCHEMY_DATABASE_URI and SQLALCHEMY_DATABASE_URI.startswith('postgres://'):
         SQLALCHEMY_DATABASE_URI = SQLALCHEMY_DATABASE_URI.replace('postgres://', 'postgresql://', 1)
 
+    # The app ships psycopg2; force that driver whatever scheme the URL carries
+    # (e.g. postgresql+psycopg:// would need psycopg v3 and crash at import)
+    if SQLALCHEMY_DATABASE_URI.startswith('postgresql+'):
+        SQLALCHEMY_DATABASE_URI = 'postgresql://' + SQLALCHEMY_DATABASE_URI.split('://', 1)[1]
+
     SQLALCHEMY_TRACK_MODIFICATIONS = False
 
     # Upload settings
