@@ -297,7 +297,7 @@
                 card.innerHTML = `
                     <div class="card-body p-2">
                         ${props.thumbnail ? `
-                            <img src="${props.thumbnail}" class="record-thumbnail mb-2">
+                            <img src="${props.thumbnail}" class="record-thumbnail mb-2" loading="lazy">
                         ` : ''}
                         <h6 class="mb-1">${props.site} - ${props.motif}</h6>
                         <p class="small text-muted mb-1">${props.type || 'No type'}</p>
