@@ -358,3 +358,7 @@ For issues or questions, please open an issue on GitHub.
 - [ ] RESTful API with authentication
 - [ ] Mobile app support
 - [ ] PDF export functionality
+
+## Railway deploy
+
+The `soqotra` web service deploys from `main` using `/railway.json` (watch paths exclude `/telegram_bot/**`). The Telegram bot is a separate service; see `telegram_bot/README.md`.
