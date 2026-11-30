@@ -1,0 +1,236 @@
+{% extends "base.html" %}
+
+{% block title %}3D Map - Soqotra Rock Art Database{% endblock %}
+
+{% block extra_head %}
+<link href="https://cdn.jsdelivr.net/npm/cesium@1.135/Build/Cesium/Widgets/widgets.css" rel="stylesheet">
+<style>
+    #cesiumContainer {
+        width: 100%;
+        height: 78vh;
+        border-radius: 4px;
+        overflow: hidden;
+    }
+    .cesium-info-panel { max-width: 320px; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="row mb-3">
+    <div class="col-md-8">
+        <h1><i class="bi bi-globe"></i> 3D Map View</h1>
+        <p class="text-muted small mb-0">
+            Drag to rotate · right-drag to tilt · scroll to zoom · click marker for details
+        </p>
+    </div>
+    <div class="col-md-4 text-end">
+        <a href="{{ url_for('map_view') }}" class="btn btn-outline-secondary btn-sm">
+            <i class="bi bi-map"></i> 2D View
+        </a>
+        <a href="{{ url_for('records') }}" class="btn btn-outline-primary btn-sm">
+            <i class="bi bi-list-ul"></i> Records
+        </a>
+    </div>
+</div>
+
+<div class="card">
+    <div class="card-body p-0">
+        <div id="cesiumContainer"></div>
+    </div>
+</div>
+
+{% if not cesium_token %}
+<div class="alert alert-warning mt-3 small mb-0">
+    <strong>Cesium Ion token missing.</strong> Set <code>CESIUM_ION_TOKEN</code> on Railway to enable
+    your DEM (asset {{ ion_terrain_asset_id or '—' }}) and orthophoto
+    (asset {{ ion_imagery_asset_id or '—' }}). Currently using OpenStreetMap on a smooth ellipsoid.
+</div>
+{% endif %}
+{% endblock %}
+
+{% block extra_scripts %}
+<script src="https://cdn.jsdelivr.net/npm/cesium@1.135/Build/Cesium/Cesium.js"></script>
+<script>
+(async function () {
+    // ?simple=1 → diagnostic mode: no Ion, no custom terrain/imagery,
+    // just OSM on the ellipsoid. Useful for isolating Cesium-side freezes.
+    const SIMPLE = new URLSearchParams(location.search).get('simple') === '1';
+
+    const ionToken = SIMPLE ? '' : {{ cesium_token | tojson }};
+    const terrainAssetId = SIMPLE ? '' : {{ ion_terrain_asset_id | tojson }};
+    const imageryAssetId = SIMPLE ? '' : {{ ion_imagery_asset_id | tojson }};
+
+    console.log('Cesium init', { simple: SIMPLE, hasToken: !!ionToken,
+                                 terrainAssetId, imageryAssetId,
+                                 cesiumVersion: Cesium.VERSION });
+
+    if (ionToken) {
+        Cesium.Ion.defaultAccessToken = ionToken;
+    }
+
+    // Build viewer with safe defaults — no Ion-only widgets when token absent.
+    const viewerOptions = {
+        baseLayerPicker: !!ionToken,
+        geocoder: !!ionToken,
+        timeline: false,
+        animation: false,
+        sceneModePicker: true,
+        navigationHelpButton: true,
+        infoBox: true,
+        selectionIndicator: true,
+        terrainProvider: undefined,    // attach below if Ion available
+    };
+
+    if (!ionToken) {
+        viewerOptions.baseLayer = Cesium.ImageryLayer.fromProviderAsync(
+            Promise.resolve(new Cesium.UrlTemplateImageryProvider({
+                url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+                subdomains: ['a', 'b', 'c'],
+                credit: '© OpenStreetMap contributors',
+                maximumLevel: 19,
+            }))
+        );
+    }
+
+    const viewer = new Cesium.Viewer('cesiumContainer', viewerOptions);
+    viewer.scene.globe.depthTestAgainstTerrain = true;
+    // Cap tile detail (raises this number → fewer tiles requested → less browser memory)
+    viewer.scene.globe.maximumScreenSpaceError = 4;
+    viewer.scene.globe.tileCacheSize = 80;
+
+    // Terrain (Ion DEM if asset set, else Cesium World Terrain, else ellipsoid).
+    if (ionToken) {
+        // Wrap each Ion call in its own try so a single failure (e.g. asset
+        // still tiling, network blip) doesn't stall the whole viewer.
+        if (terrainAssetId && terrainAssetId.trim()) {
+            try {
+                console.log('Loading custom terrain asset', terrainAssetId);
+                const tProvider = await Cesium.CesiumTerrainProvider.fromIonAssetId(
+                    parseInt(terrainAssetId, 10)
+                );
+                viewer.scene.setTerrain(new Cesium.Terrain(Promise.resolve(tProvider)));
+                console.log('Custom terrain loaded');
+            } catch (e) {
+                console.warn('Custom terrain failed, falling back to Cesium World Terrain:', e);
+                try {
+                    const fallback = await Cesium.CesiumTerrainProvider.fromIonAssetId(1);
+                    viewer.scene.setTerrain(new Cesium.Terrain(Promise.resolve(fallback)));
+                } catch (e2) {
+                    console.warn('Fallback terrain also failed, ellipsoid only:', e2);
+                }
+            }
+        }
+
+        // Custom orthophoto imagery layer overlaid above the base layer.
+        if (imageryAssetId && imageryAssetId.trim()) {
+            try {
+                console.log('Loading custom imagery asset', imageryAssetId);
+                const imageryProvider = await Cesium.IonImageryProvider.fromAssetId(
+                    parseInt(imageryAssetId, 10)
+                );
+                viewer.imageryLayers.addImageryProvider(imageryProvider);
+                console.log('Custom imagery loaded');
+            } catch (e) {
+                console.warn('Imagery asset load failed (still tiling on Cesium Ion?):', e);
+            }
+        }
+    }
+
+    // Catch render errors so a tile-decoding crash doesn't freeze the page.
+    // Setting `useDefaultRenderLoop = false` here would *stop* the page; we
+    // instead let Cesium recover by re-requesting a render after each error.
+    viewer.scene.renderError.addEventListener((scene, error) => {
+        console.error('Cesium renderError (recoverable):', error);
+        try { scene.requestRender(); } catch (e) {}
+    });
+    // Surface uncaught promise rejections from Cesium async loaders too,
+    // so the page doesn't silently freeze.
+    window.addEventListener('unhandledrejection', (ev) => {
+        console.error('Cesium unhandled rejection:', ev.reason);
+    });
+
+    // Initial camera over Soqotra
+    viewer.camera.flyTo({
+        destination: Cesium.Cartesian3.fromDegrees(54.0, 12.5, 80000),
+        orientation: { heading: 0, pitch: Cesium.Math.toRadians(-45), roll: 0 },
+        duration: 0,
+    });
+
+    // Markers
+    let geo;
+    try {
+        const r = await fetch("{{ url_for('api_records_geojson') }}");
+        geo = await r.json();
+    } catch (e) {
+        console.error('Failed to load records:', e);
+        return;
+    }
+
+    // Use the `point` primitive (a flat circle, no texture) instead of a
+    // billboard. The billboard route was triggering RangeError: Invalid array
+    // length deep inside Cesium when the texture got rebuilt during a
+    // terrain reproject.
+    const NOMARKERS = new URLSearchParams(location.search).get('nomarkers') === '1';
+
+    if (!NOMARKERS) {
+        for (const f of geo.features) {
+            const [lng, lat] = f.geometry.coordinates;
+            // Skip invalid coords that would feed NaN into Cesium internals
+            if (!isFinite(lng) || !isFinite(lat) ||
+                Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+                console.warn('Skipping bad coords for record', f.properties.id, lng, lat);
+                continue;
+            }
+            const p = f.properties;
+            const desc = `
+                <div class="cesium-info-panel">
+                    <h4>${p.site} - ${p.motif}</h4>
+                    <p><strong>Type:</strong> ${p.type || '—'}</p>
+                    <p><strong>Panel:</strong> ${p.panel || '—'}</p>
+                    <p><strong>Date:</strong> ${p.date || '—'}</p>
+                    ${p.description ? `<p>${p.description.substring(0, 250)}${p.description.length > 250 ? '…' : ''}</p>` : ''}
+                    <p>${p.image_count || 0} image(s)</p>
+                    <a href="/record/${p.id}" target="_blank">Open record →</a>
+                </div>`;
+            viewer.entities.add({
+                name: `${p.site} - ${p.motif}`,
+                position: Cesium.Cartesian3.fromDegrees(lng, lat),
+                point: {
+                    pixelSize: 12,
+                    color: Cesium.Color.RED,
+                    outlineColor: Cesium.Color.BLACK,
+                    outlineWidth: 2,
+                    heightReference: Cesium.HeightReference.CLAMP_TO_GROUND,
+                    disableDepthTestDistance: Number.POSITIVE_INFINITY,
+                },
+                description: desc,
+            });
+        }
+        console.log('Added', viewer.entities.values.length, 'point markers');
+    } else {
+        console.log('Markers disabled via ?nomarkers=1');
+    }
+
+    // Auto-zoom to fit the markers (only when at least one is visible).
+    if (!NOMARKERS && viewer.entities.values.length > 0) {
+        // Wait for the next frame so the entities have positions ready.
+        setTimeout(async () => {
+            try {
+                await viewer.flyTo(viewer.entities, {
+                    duration: 2.0,
+                    offset: new Cesium.HeadingPitchRange(
+                        0,
+                        Cesium.Math.toRadians(-40),
+                        4000,
+                    ),
+                });
+            } catch (e) {
+                console.warn('flyTo failed:', e);
+            }
+        }, 600);
+    }
+
+    console.log(`Loaded ${geo.features.length} rock-art markers in 3D`);
+})();
+</script>
+{% endblock %}

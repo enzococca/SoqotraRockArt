@@ -147,7 +147,12 @@
                                     <a href="{{ url_for('image_view', image_id=image.id) }}"
                                        class="btn btn-outline-primary"
                                        title="Open with magnifier & screenshot">
-                                        <i class="bi bi-zoom-in"></i> View
+                                        <i class="bi bi-zoom-in"></i>
+                                    </a>
+                                    <a href="{{ url_for('trace_image', record_id=record.id, image_id=image.id) }}"
+                                       class="btn btn-outline-success"
+                                       title="Open tracing editor">
+                                        <i class="bi bi-vector-pen"></i> Trace
                                     </a>
                                     <a href="{{ image.image_path|image_url }}"
                                        class="btn btn-outline-secondary"

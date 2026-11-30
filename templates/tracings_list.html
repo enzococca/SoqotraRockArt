@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+
+{% block title %}Tracings{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3">
+    <h1><i class="bi bi-vector-pen"></i> Tracings {% if tag %}<small class="text-muted">tag: <code>{{ tag }}</code></small>{% endif %}</h1>
+    <form method="GET" class="d-flex">
+        <input type="text" name="tag" value="{{ tag or '' }}" placeholder="filter by tag…" class="form-control form-control-sm me-1" list="tagSuggestions">
+        <button class="btn btn-sm btn-primary">Filter</button>
+        {% if tag %}<a href="{{ url_for('tracings_list') }}" class="btn btn-sm btn-outline-secondary ms-1">Clear</a>{% endif %}
+        <datalist id="tagSuggestions"></datalist>
+    </form>
+</div>
+
+{% if pagination.items %}
+<div class="row g-3">
+    {% for t in pagination.items %}
+    <div class="col-6 col-md-4 col-lg-3">
+        <a href="{{ url_for('tracing_detail', tracing_id=t.id) }}" class="text-decoration-none">
+            <div class="card h-100">
+                <img src="{{ t.thumbnail_path | tracing_url }}"
+                     class="card-img-top"
+                     style="aspect-ratio: 1/1; object-fit: cover;"
+                     alt="Tracing #{{ t.id }}">
+                <div class="card-body p-2">
+                    <p class="mb-1 small">
+                        <strong>{{ t.record.site }}</strong> {{ t.record.motif }}
+                    </p>
+                    <p class="mb-0">
+                        {% for tg in (t.global_tags or [])[:3] %}
+                            <span class="badge bg-primary">{{ tg }}</span>
+                        {% endfor %}
+                        {% for tg in (t.region_tags or [])[:3] %}
+                            <span class="badge bg-secondary">{{ tg }}</span>
+                        {% endfor %}
+                    </p>
+                </div>
+            </div>
+        </a>
+    </div>
+    {% endfor %}
+</div>
+
+{# pagination #}
+{% if pagination.pages > 1 %}
+<nav class="mt-4">
+    <ul class="pagination justify-content-center">
+        {% for p in pagination.iter_pages(left_edge=1, left_current=1, right_current=2, right_edge=1) %}
+            {% if p %}
+                <li class="page-item {{ 'active' if p == pagination.page else '' }}">
+                    <a class="page-link" href="?page={{ p }}{% if tag %}&tag={{ tag }}{% endif %}">{{ p }}</a>
+                </li>
+            {% else %}
+                <li class="page-item disabled"><span class="page-link">…</span></li>
+            {% endif %}
+        {% endfor %}
+    </ul>
+</nav>
+{% endif %}
+{% else %}
+<div class="alert alert-info">
+    No tracings yet{% if tag %} for tag <code>{{ tag }}</code>{% endif %}.
+    Open a record image and click <strong>Trace</strong> to create one.
+</div>
+{% endif %}
+{% endblock %}
+
+{% block extra_scripts %}
+<script>
+fetch("{{ url_for('api_tracings_tags') }}").then(r => r.json()).then(tags => {
+    const dl = document.getElementById('tagSuggestions');
+    tags.forEach(t => { const o = document.createElement('option'); o.value = t; dl.appendChild(o); });
+}).catch(() => {});
+</script>
+{% endblock %}
