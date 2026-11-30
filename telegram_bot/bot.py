@@ -64,6 +64,8 @@ logging.basicConfig(
     level=logging.INFO,
 )
 log = logging.getLogger('soqotra-bot')
+# httpx logs every request URL at INFO, and Telegram URLs embed the bot token
+logging.getLogger('httpx').setLevel(logging.WARNING)
 
 # Conversation states
 ASK_PHOTO, ASK_LOCATION, ASK_SITE, ASK_MOTIF, ASK_TYPE, CONFIRM = range(6)
@@ -532,6 +534,20 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log handler errors; a polling Conflict during a redeploy overlap is expected."""
+    from telegram.error import Conflict
+    if isinstance(context.error, Conflict):
+        log.warning('getUpdates conflict (another instance still polling, e.g. during redeploy)')
+        return
+    log.error('Unhandled error', exc_info=context.error)
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            await update.effective_message.reply_text('Errore interno, riprova tra poco.')
+        except Exception:
+            pass
+
+
 def build_app() -> Application:
     app = Application.builder().token(BOT_TOKEN).build()
 
@@ -555,6 +571,7 @@ def build_app() -> Application:
     app.add_handler(CommandHandler('revoke', revoke_cmd))
     app.add_handler(CommandHandler('users', users_cmd))
     app.add_handler(conv)
+    app.add_error_handler(on_error)
     return app
 
 
