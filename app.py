@@ -80,7 +80,14 @@ def get_dropbox_temporary_link(dropbox_path):
     # Generate new temporary link
     try:
         import dropbox
-        dbx = dropbox.Dropbox(app.config['DROPBOX_ACCESS_TOKEN'])
+        if app.config.get('DROPBOX_REFRESH_TOKEN'):
+            dbx = dropbox.Dropbox(
+                oauth2_refresh_token=app.config['DROPBOX_REFRESH_TOKEN'],
+                app_key=app.config['DROPBOX_APP_KEY'],
+                app_secret=app.config['DROPBOX_APP_SECRET'],
+            )
+        else:
+            dbx = dropbox.Dropbox(app.config['DROPBOX_ACCESS_TOKEN'])
 
         # Get temporary link (valid for 4 hours)
         result = dbx.files_get_temporary_link(dropbox_path)

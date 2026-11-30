@@ -52,6 +52,11 @@ class Config:
     # MUST be set in environment variables - no fallback as tokens expire
     DROPBOX_ACCESS_TOKEN = os.environ.get('DROPBOX_ACCESS_TOKEN')
 
+    # Preferred: refresh-token auth (does not expire)
+    DROPBOX_APP_KEY = os.environ.get('DROPBOX_APP_KEY')
+    DROPBOX_APP_SECRET = os.environ.get('DROPBOX_APP_SECRET')
+    DROPBOX_REFRESH_TOKEN = os.environ.get('DROPBOX_REFRESH_TOKEN')
+
     # Dropbox folder paths (relative to Dropbox root)
     DROPBOX_ORIGINAL_FOLDER = '/Soqotra/ROCKART DATABASE/original_images'
     DROPBOX_THUMBNAIL_FOLDER = '/Soqotra/ROCKART DATABASE/thumbnails'
