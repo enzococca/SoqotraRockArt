@@ -1,109 +1,195 @@
 {% extends "base.html" %}
 
-{% block title %}Dashboard - Soqotra Rock Art Database{% endblock %}
+{% block title %}Field Journal — Soqotra Rock Art{% endblock %}
 
 {% block content %}
-<h1 class="mb-4">
-    <i class="bi bi-speedometer2"></i> Dashboard
-</h1>
+<!-- Hero band -->
+<div class="row align-items-end mb-4 fade-up">
+    <div class="col-lg-8">
+        <div class="display-eyebrow">Archaeological field database · Soqotra island</div>
+        <h1 class="display-title">
+            Welcome back, <span class="accent">{{ current_user.username }}</span>.
+        </h1>
+        <p class="lead" style="font-family: var(--font-body); color: var(--ink-soft); max-width: 60ch;">
+            Pictograms, petroglyphs and inscriptions catalogued across the
+            Hadibu plateau and the southern coast.
+        </p>
+    </div>
+    <div class="col-lg-4 text-lg-end">
+        {% if current_user.is_editor %}
+        <a class="btn btn-primary" href="{{ url_for('record_create') }}">
+            <i class="bi bi-plus-lg"></i> New record
+        </a>
+        {% endif %}
+        <a class="btn btn-outline-secondary" href="{{ url_for('records') }}">
+            <i class="bi bi-list-ul"></i> All records
+        </a>
+    </div>
+</div>
 
-<!-- Statistics Cards -->
-<div class="row mb-4">
-    <div class="col-md-4">
-        <div class="card text-white bg-primary">
-            <div class="card-body">
-                <h5 class="card-title">
-                    <i class="bi bi-database"></i> Total Records
-                </h5>
-                <p class="card-text display-4">{{ total_records }}</p>
+<!-- Stat tiles -->
+<div class="section-rule">Index of holdings</div>
+<div class="row g-3 mb-4" id="statTiles">
+    <div class="col-6 col-md-4 col-lg-2"><div class="stat-tile fade-up"><div class="label">Records</div><div class="value" data-stat="records">—</div><div class="sub">rock-art entries</div></div></div>
+    <div class="col-6 col-md-4 col-lg-2"><div class="stat-tile fade-up"><div class="label">Images</div><div class="value" data-stat="images">—</div><div class="sub">photographs</div></div></div>
+    <div class="col-6 col-md-4 col-lg-2"><div class="stat-tile fade-up"><div class="label">Tracings</div><div class="value" data-stat="tracings">—</div><div class="sub">overlays</div></div></div>
+    <div class="col-6 col-md-4 col-lg-2"><div class="stat-tile fade-up"><div class="label">Sites</div><div class="value" data-stat="sites">—</div><div class="sub">unique locations</div></div></div>
+    <div class="col-6 col-md-4 col-lg-2"><div class="stat-tile fade-up"><div class="label">Types</div><div class="value" data-stat="types">—</div><div class="sub">classifications</div></div></div>
+    <div class="col-6 col-md-4 col-lg-2"><div class="stat-tile fade-up"><div class="label">Geo-located</div><div class="value" data-stat="with_coords">—</div><div class="sub">with lat/lng</div></div></div>
+</div>
+
+<!-- Charts -->
+<div class="row g-3 mb-4">
+    <div class="col-lg-7">
+        <div class="card h-100">
+            <div class="card-header py-2 d-flex justify-content-between">
+                <span>Records by type</span>
+                <a href="{{ url_for('types_list') }}" class="text-mono small text-decoration-none" style="color: var(--ink-soft);">manage →</a>
+            </div>
+            <div class="card-body" style="min-height: 320px;">
+                <canvas id="chartByType"></canvas>
             </div>
         </div>
     </div>
-    <div class="col-md-4">
-        <div class="card text-white bg-success">
-            <div class="card-body">
-                <h5 class="card-title">
-                    <i class="bi bi-images"></i> Total Images
-                </h5>
-                <p class="card-text display-4">{{ total_images }}</p>
-            </div>
-        </div>
-    </div>
-    <div class="col-md-4">
-        <div class="card text-white bg-info">
-            <div class="card-body">
-                <h5 class="card-title">
-                    <i class="bi bi-image-fill"></i> Images per Record
-                </h5>
-                <p class="card-text display-4">{{ "%.1f"|format(total_images / total_records if total_records > 0 else 0) }}</p>
+    <div class="col-lg-5">
+        <div class="card h-100">
+            <div class="card-header py-2">Records by site</div>
+            <div class="card-body" style="min-height: 320px;">
+                <canvas id="chartBySite"></canvas>
             </div>
         </div>
     </div>
 </div>
 
-<!-- Quick Actions -->
-<div class="row mb-4">
-    <div class="col-12">
-        <h3>Quick Actions</h3>
-        <div class="btn-group" role="group">
-            <a href="{{ url_for('record_create') }}" class="btn btn-primary">
-                <i class="bi bi-plus-circle"></i> New Record
-            </a>
-            <a href="{{ url_for('records') }}" class="btn btn-outline-primary">
-                <i class="bi bi-list-ul"></i> View All Records
-            </a>
-            <a href="{{ url_for('map_view') }}" class="btn btn-outline-primary">
-                <i class="bi bi-map"></i> View Map
-            </a>
-            <a href="{{ url_for('export_excel') }}" class="btn btn-outline-primary">
-                <i class="bi bi-download"></i> Export to Excel
-            </a>
+<div class="row g-3 mb-4">
+    <div class="col-lg-8">
+        <div class="card">
+            <div class="card-header py-2 d-flex justify-content-between">
+                <span>Activity (last 60 days)</span>
+                {% if current_user.is_admin %}
+                <a href="{{ url_for('admin_audit') }}" class="text-mono small text-decoration-none" style="color: var(--ink-soft);">audit log →</a>
+                {% endif %}
+            </div>
+            <div class="card-body" style="min-height: 220px;">
+                <canvas id="chartTimeline"></canvas>
+            </div>
+        </div>
+    </div>
+    <div class="col-lg-4">
+        <div class="card h-100">
+            <div class="card-header py-2 d-flex justify-content-between">
+                <span>Tracing tag cloud</span>
+                <a href="{{ url_for('tracings_list') }}" class="text-mono small text-decoration-none" style="color: var(--ink-soft);">all →</a>
+            </div>
+            <div class="card-body" id="tagCloud" style="min-height: 220px;">
+                <em class="text-muted small">loading…</em>
+            </div>
         </div>
     </div>
 </div>
 
-<!-- Recent Records -->
-<div class="row">
-    <div class="col-12">
-        <h3>Recent Records</h3>
-        <div class="table-responsive">
-            <table class="table table-striped table-hover">
-                <thead>
-                    <tr>
-                        <th>ID</th>
-                        <th>Site</th>
-                        <th>Motif</th>
-                        <th>Type</th>
-                        <th>Images</th>
-                        <th>Date</th>
-                        <th>Actions</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for record in recent_records %}
-                    <tr>
-                        <td>{{ record.id }}</td>
-                        <td>{{ record.site }}</td>
-                        <td>{{ record.motif }}</td>
-                        <td>{{ record.type or '-' }}</td>
-                        <td>
-                            <span class="badge bg-secondary">{{ record.images|length }}</span>
-                        </td>
-                        <td>{{ record.date.strftime('%Y-%m-%d') if record.date else '-' }}</td>
-                        <td>
-                            <a href="{{ url_for('record_detail', record_id=record.id) }}" class="btn btn-sm btn-outline-primary">
-                                <i class="bi bi-eye"></i> View
-                            </a>
-                        </td>
-                    </tr>
-                    {% else %}
-                    <tr>
-                        <td colspan="7" class="text-center text-muted">No records yet. <a href="{{ url_for('record_create') }}">Create your first record</a></td>
-                    </tr>
-                    {% endfor %}
-                </tbody>
-            </table>
-        </div>
+<!-- Recent records -->
+<div class="section-rule">Latest entries</div>
+<div class="row g-3 mb-5">
+    {% for r in recent_records %}
+    <div class="col-6 col-md-4 col-lg-3">
+        <a class="record-card" href="{{ url_for('record_detail', record_id=r.id) }}">
+            {% if r.images %}
+            <img class="thumb" src="{{ r.images[0].thumbnail_path|image_url }}" alt="">
+            {% else %}
+            <div class="thumb d-flex align-items-center justify-content-center" style="font-family: var(--font-mono); color: var(--ink-soft);">no image</div>
+            {% endif %}
+            <div class="meta">
+                <div class="site">{{ r.site }}</div>
+                <div class="motif">{{ r.motif }} {% if r.type %}· {{ r.type }}{% endif %}</div>
+            </div>
+        </a>
     </div>
+    {% endfor %}
 </div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<script>
+(async function () {
+    const r = await fetch("{{ url_for('api_stats') }}");
+    const data = await r.json();
+
+    // Animate stat tiles
+    const tiles = document.querySelectorAll('[data-stat]');
+    tiles.forEach(el => {
+        const target = data.totals[el.dataset.stat] ?? 0;
+        let cur = 0;
+        const step = Math.max(1, Math.ceil(target / 30));
+        const tick = setInterval(() => {
+            cur = Math.min(target, cur + step);
+            el.textContent = cur.toLocaleString('en-US');
+            if (cur >= target) clearInterval(tick);
+        }, 22);
+    });
+
+    const css = getComputedStyle(document.documentElement);
+    const C = (k) => css.getPropertyValue(k).trim();
+    const PALETTE = [C('--rust'), C('--terracotta'), C('--sage'), C('--sea'), C('--ochre'), C('--ink-soft'), C('--sand'), '#7e9b8c', '#b8896a', '#3e3a31'];
+    Chart.defaults.font.family = "'Spectral', Georgia, serif";
+    Chart.defaults.color = C('--ink');
+    Chart.defaults.borderColor = C('--rule');
+
+    const typeEntries = Object.entries(data.by_type).slice(0, 10);
+    new Chart(document.getElementById('chartByType'), {
+        type: 'bar',
+        data: { labels: typeEntries.map(([k]) => k),
+            datasets: [{ data: typeEntries.map(([, v]) => v),
+                backgroundColor: typeEntries.map((_, i) => PALETTE[i % PALETTE.length]),
+                borderColor: C('--ink'), borderWidth: 1 }] },
+        options: { indexAxis: 'y', maintainAspectRatio: false, responsive: true,
+            plugins: { legend: { display: false } },
+            scales: { x: { beginAtZero: true, grid: { color: 'rgba(0,0,0,0.05)' } } } },
+    });
+
+    const siteEntries = Object.entries(data.by_site);
+    new Chart(document.getElementById('chartBySite'), {
+        type: 'doughnut',
+        data: { labels: siteEntries.map(([k]) => k),
+            datasets: [{ data: siteEntries.map(([, v]) => v),
+                backgroundColor: siteEntries.map((_, i) => PALETTE[i % PALETTE.length]),
+                borderColor: C('--parchment'), borderWidth: 2 }] },
+        options: { maintainAspectRatio: false, cutout: '60%',
+            plugins: { legend: { position: 'bottom', labels: { boxWidth: 12, font: { size: 11 } } } } },
+    });
+
+    new Chart(document.getElementById('chartTimeline'), {
+        type: 'line',
+        data: { labels: data.timeline.map(d => d.day),
+            datasets: [{ label: 'records added',
+                data: data.timeline.map(d => d.count),
+                borderColor: C('--rust'),
+                backgroundColor: 'rgba(141,75,39,0.15)',
+                fill: true, tension: 0.25, borderWidth: 2,
+                pointRadius: 3, pointBackgroundColor: C('--ink') }] },
+        options: { maintainAspectRatio: false, responsive: true,
+            plugins: { legend: { display: false } },
+            scales: { x: { grid: { color: 'rgba(0,0,0,0.05)' } },
+                      y: { beginAtZero: true, grid: { color: 'rgba(0,0,0,0.05)' } } } },
+    });
+
+    const cloud = document.getElementById('tagCloud');
+    cloud.innerHTML = '';
+    if (!data.tag_cloud.length) {
+        cloud.innerHTML = '<em class="text-muted small">no tags yet</em>';
+    } else {
+        const max = Math.max(...data.tag_cloud.map(t => t.count));
+        data.tag_cloud.forEach(t => {
+            const a = document.createElement('a');
+            a.className = 'field-tag';
+            a.href = '/tracings?tag=' + encodeURIComponent(t.tag);
+            const scale = 0.85 + (t.count / max) * 1.0;
+            a.style.fontSize = scale.toFixed(2) + 'rem';
+            a.textContent = t.tag + ' · ' + t.count;
+            cloud.appendChild(a);
+        });
+    }
+})();
+</script>
 {% endblock %}

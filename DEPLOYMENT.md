@@ -1,194 +1,192 @@
-# Deployment su Render.com
+# Deployment su Railway
 
-Questa guida spiega come deployare l'applicazione Soqotra Rock Art Database su Render.com.
+Guida per deployare l'applicazione Soqotra Rock Art Database su [Railway](https://railway.app).
+Sostituisce il vecchio deploy su Render.
 
 ## Prerequisiti
 
-1. Account GitHub con il repository del progetto
-2. Account Render.com (gratuito)
-3. Token Dropbox API (già configurato)
+1. Account Railway (https://railway.app)
+2. Railway CLI installato (`brew install railway` oppure `npm i -g @railway/cli`)
+3. Token di refresh Dropbox generato (vedi sezione **Dropbox OAuth2** sotto)
+4. Repo GitHub collegato (opzionale ma consigliato per deploy automatico su push)
 
-## File di Configurazione
+## File di configurazione
 
-I seguenti file sono stati preparati per il deployment:
+- `railway.json` — configurazione del servizio (build, start, healthcheck)
+- `Procfile` — comando di start (`gunicorn -w 4 -b 0.0.0.0:$PORT app:app`)
+- `runtime.txt` — versione Python (3.11.6)
+- `requirements.txt` — dipendenze Python
+- `.env.example` — template variabili d'ambiente
 
-- `build.sh`: Script di build per Render
-- `render.yaml`: Configurazione servizio Render
-- `requirements.txt`: Dipendenze Python (include dropbox)
-- `.env.example`: Template variabili d'ambiente
+## Dropbox OAuth2 (refresh token)
 
-## Passaggi per il Deployment
+Il vecchio access token Dropbox (4h di vita) è stato sostituito con il flow refresh-token (vita illimitata, l'SDK rinnova l'access token in automatico).
 
-### 1. Preparazione Repository GitHub
+### 1. App Dropbox
 
-```bash
-# Assicurati di essere nella directory web-app
-cd /Volumes/extesione4T/SoqotraDBManager/database-rockart/web-app
+Vai su https://www.dropbox.com/developers/apps e apri (o crea) l'app:
 
-# Aggiungi i file al repository (se non già fatto)
-git add .
-git commit -m "Prepare for Render deployment"
-git push origin main
-```
+- **Permission type**: App folder o Full Dropbox (a seconda di dove tieni la cartella `/Soqotra/ROCKART DATABASE/`)
+- **Permissions** (tab Permissions): abilita almeno
+  - `files.content.read`
+  - `files.content.write`
+  - `files.metadata.read`
+- Clicca **Submit** dopo aver cambiato i permessi
 
-### 2. Creazione Servizio su Render
+Annota da tab **Settings**:
+- `App key`
+- `App secret`
 
-1. Vai su https://render.com e accedi
-2. Clicca su "New +" → "Blueprint"
-3. Connetti il tuo repository GitHub
-4. Seleziona il repository `database-rockart`
-5. Render rileverà automaticamente il file `render.yaml`
+### 2. Generare il refresh token
 
-### 3. Configurazione Variabili d'Ambiente
-
-Dopo aver creato il servizio, vai su **Environment** e aggiungi:
-
-#### Variabili Obbligatorie:
-
-| Nome | Valore | Note |
-|------|--------|------|
-| `FLASK_ENV` | `production` | Già in render.yaml |
-| `SECRET_KEY` | Auto-generato | Già in render.yaml |
-| `DATABASE_URL` | Auto-generato | Da PostgreSQL database |
-| `USE_DROPBOX` | `true` | Già in render.yaml |
-| `DROPBOX_ACCESS_TOKEN` | `sl.u.AGHtkM2V...` | **INSERIRE MANUALMENTE** |
-
-**IMPORTANTE**: Dovrai inserire manualmente il token Dropbox nella dashboard di Render:
-1. Environment tab
-2. Add Environment Variable
-3. Key: `DROPBOX_ACCESS_TOKEN`
-4. Value: Il tuo token completo
-
-### 4. Database PostgreSQL
-
-Render creerà automaticamente un database PostgreSQL gratuito:
-- Nome: `soqotra-db`
-- User: `rockart_user`
-- Database: `rockart_db`
-
-Il connection string sarà automaticamente disponibile in `DATABASE_URL`.
-
-### 5. Primo Deploy
-
-1. Il deploy partirà automaticamente dopo la creazione del servizio
-2. Controlla i logs nella dashboard Render
-3. Aspetta che il build completi (5-10 minuti)
-
-### 6. Migrazione Dati (se necessario)
-
-Se hai già un database SQLite locale e vuoi migrarlo:
+In locale, dentro `database-rockart/web-app/`:
 
 ```bash
-# 1. Esporta dati da SQLite
-python export_data.py > data.json
-
-# 2. Importa su PostgreSQL (dopo il deploy)
-# Usa il connection string da Render dashboard
-export DATABASE_URL="postgresql://..."
-python import_data.py data.json
+python get_dropbox_refresh_token.py
 ```
 
-### 7. Creazione Primo Utente
+Lo script:
+1. Chiede App key + App secret
+2. Apre un URL di autorizzazione Dropbox
+3. Tu autorizzi e copi il code
+4. Stampa i tre valori da settare:
+   - `DROPBOX_APP_KEY`
+   - `DROPBOX_APP_SECRET`
+   - `DROPBOX_REFRESH_TOKEN`
 
-Dopo il deploy, crea il primo utente admin:
+Salvali nel `.env` per lo sviluppo locale e nelle Variables di Railway per la produzione.
+
+## Deploy su Railway
+
+### 1. Login
 
 ```bash
-# Connettiti al database PostgreSQL da Render shell
-# Dashboard → Shell tab
-
-python -c "
-from app import app, db, User
-with app.app_context():
-    user = User(username='admin', email='admin@example.com')
-    user.set_password('your-secure-password')
-    db.session.add(user)
-    db.session.commit()
-    print('Admin user created!')
-"
+railway login
 ```
 
-## Post-Deployment
+### 2. Inizializza il progetto
 
-### Verifica Funzionamento
-
-1. Apri l'URL del servizio (es: `https://soqotra-rockart.onrender.com`)
-2. Login con le credenziali create
-3. Carica un'immagine di test
-4. Verifica che si carichi da Dropbox (controlla i logs)
-
-### Monitoraggio
-
-- **Logs**: Dashboard Render → Logs tab
-- **Metrics**: Dashboard Render → Metrics tab
-- **Database**: Dashboard Render → Database → Info
-
-### Troubleshooting
-
-#### Errore: "Database connection failed"
-- Verifica che `DATABASE_URL` sia configurato correttamente
-- Controlla i logs del database
-
-#### Errore: "Dropbox API Error"
-- Verifica che `DROPBOX_ACCESS_TOKEN` sia inserito correttamente
-- Controlla che il token non sia scaduto
-- Verifica i permessi dell'app Dropbox
-
-#### Immagini non si caricano
-- Controlla i logs per errori Dropbox
-- Verifica che `USE_DROPBOX=true`
-- Controlla le cartelle Dropbox esistano
-
-## Costi
-
-### Piano Gratuito Render:
-- ✅ 750 ore/mese di web service
-- ✅ Database PostgreSQL gratis (90 giorni, poi $7/mese)
-- ✅ SSL automatico
-- ⚠️ Il servizio va in sleep dopo 15 minuti di inattività
-
-### Upgrade Consigliato (se necessario):
-- **Starter Plan**: $7/mese (no sleep, 512MB RAM)
-- **PostgreSQL**: $7/mese (dopo trial gratuito)
-
-## Aggiornamenti
-
-Per aggiornare l'applicazione:
+Dalla root del repo (`database-rockart/web-app/`):
 
 ```bash
-git add .
-git commit -m "Update description"
-git push origin main
+railway init
 ```
 
-Render farà automaticamente il re-deploy.
+Scegli **Empty Project** o un nome, es. `soqotra-rockart`.
 
-## Backup
+### 3. Aggiungi PostgreSQL
 
-### Database Backup Automatico
-Render fa backup automatici del database PostgreSQL.
-
-### Backup Manuale
 ```bash
-# Download backup da Render dashboard
-# Database → Backups → Download
+railway add --plugin postgresql
 ```
 
-## Domini Personalizzati
+Railway crea il database e inietta automaticamente `DATABASE_URL` nelle env vars del servizio web. Il prefisso `postgres://` viene riscritto a `postgresql://` da `config.py`.
 
-Per usare un dominio personalizzato (es: rockart.soqotra.org):
+### 4. Set delle variabili d'ambiente
 
-1. Dashboard → Settings → Custom Domains
-2. Aggiungi il dominio
-3. Configura DNS secondo istruzioni Render
+```bash
+railway variables --set FLASK_ENV=production \
+                  --set SECRET_KEY="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')" \
+                  --set USE_DROPBOX=True \
+                  --set DROPBOX_APP_KEY="..." \
+                  --set DROPBOX_APP_SECRET="..." \
+                  --set DROPBOX_REFRESH_TOKEN="..."
+```
 
-## Supporto
+(Sostituisci i tre valori Dropbox con quelli generati allo step precedente.)
 
-- Documentazione Render: https://render.com/docs
-- Dropbox API Docs: https://www.dropbox.com/developers/documentation
-- Issues: Apri issue su GitHub repository
+### 5. Deploy
+
+```bash
+railway up
+```
+
+Railway builda con Nixpacks (rileva Python da `requirements.txt`), installa le deps, e avvia il container con il comando in `railway.json`.
+
+### 6. Esponi al pubblico
+
+```bash
+railway domain
+```
+
+Genera un dominio `*.up.railway.app` (es: `soqotra-rockart.up.railway.app`).
+
+### 7. Inizializza schema database
+
+Se la DB è vuota (deploy nuovo, no migrazione da Render), inizializza:
+
+```bash
+railway run flask initdb
+```
+
+Crea tabelle + utente admin (`admin` / `admin123` — cambialo subito).
+
+Se invece migri i dati da Render, salta questo step e segui la sezione **Migrazione dati**.
+
+## Migrazione dati da SQLite locale
+
+Render girava con SQLite effimero — i dati veri stanno in `rockart.db` locale (667 record + 1560 immagini al 20/11/2025). Lo script `migrate_sqlite_to_postgres.py` copia tutto su Railway Postgres.
+
+```bash
+# Recupera la URL Postgres del progetto Railway (dopo `railway add postgresql`)
+export TARGET_DATABASE_URL="$(railway variables --kv | grep '^DATABASE_URL=' | cut -d= -f2-)"
+
+# Migrazione (legge rockart.db locale, scrive su Railway Postgres)
+python migrate_sqlite_to_postgres.py
+```
+
+Lo script:
+- Crea lo schema sul target via `db.create_all()`
+- Si rifiuta di procedere se la DB target ha già record (safety guard)
+- Copia `users`, `type_descriptions`, `rockart`, `images` nell'ordine corretto
+- Resetta le sequence Postgres dopo l'insert (importante, altrimenti i `nextval()` collidono con gli id appena inseriti)
+
+Le immagini sono già su Dropbox (USE_DROPBOX=true) — non servono migrazioni di file.
+
+## Post-deployment
+
+### Verifica
+
+1. Apri l'URL Railway
+2. Login con le credenziali (admin/admin123 se DB nuova, altrimenti quelle esistenti)
+3. Apri un record con immagini → verifica che le immagini si carichino da Dropbox (l'URL avrà `dropboxusercontent.com`)
+4. Controlla i log: `railway logs`
+
+### Spegnere Render
+
+Solo dopo aver verificato che Railway funziona correttamente:
+
+1. Render dashboard → servizio `soqotra-rockart` → Settings → **Delete Service**
+2. Render dashboard → database `soqotra-db` → Settings → **Delete Database** (se non lo usi più)
+
+### Aggiornamenti futuri
+
+```bash
+git push origin main          # se collegato a GitHub: deploy automatico
+# oppure
+railway up                     # deploy manuale dalla CLI
+```
+
+## Troubleshooting
+
+### `Dropbox API Error: ... oauth2 ...`
+- Controlla che le tre env var Dropbox siano settate correttamente
+- Verifica che l'app Dropbox abbia i permessi corretti (deve essere stata fatta **Submit** dopo averli cambiati)
+- Rigenera il refresh token se l'app secret è stato ruotato
+
+### `Database connection failed`
+- Verifica che il plugin Postgres Railway sia attaccato al servizio (Railway dashboard → Variables)
+- `DATABASE_URL` deve essere visibile tra le env vars del servizio web
+
+### Healthcheck fallisce
+- Il container risponde su `0.0.0.0:$PORT`? Controlla che `Procfile`/`railway.json` usino `$PORT`
+- `/login` ritorna 200 senza autenticazione, quindi è un healthcheck valido
+
+### Costi
+- **Hobby plan** Railway: $5/mese di crediti gratis (sufficienti per piccoli progetti)
+- Postgres + web service consumano insieme circa $0.01-0.03/h a riposo
 
 ---
 
-**Data deployment**: [da inserire]  
-**Versione**: 1.0.0  
-**Ultimo aggiornamento**: 2025-11-20
+**Ultimo aggiornamento**: 2026-04-27
+**Versione**: 2.0.0 (Railway + Dropbox refresh-token)

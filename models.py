@@ -4,13 +4,18 @@ Database models for the Rock Art application.
 from datetime import datetime
 from flask_sqlalchemy import SQLAlchemy
 from flask_login import UserMixin
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from werkzeug.security import generate_password_hash, check_password_hash
 
 db = SQLAlchemy()
 
 
+ROLES = ('viewer', 'editor', 'admin')
+ROLE_RANK = {'viewer': 1, 'editor': 2, 'admin': 3}
+
+
 class User(UserMixin, db.Model):
-    """User model for authentication."""
+    """User model for authentication + RBAC."""
     __tablename__ = 'users'
 
     id = db.Column(db.Integer, primary_key=True)
@@ -18,32 +23,47 @@ class User(UserMixin, db.Model):
     email = db.Column(db.String(120), unique=True, nullable=False)
     password_hash = db.Column(db.String(255), nullable=False)
     is_active = db.Column(db.Boolean, default=True)
-    is_approved = db.Column(db.Boolean, default=False, index=True)  # Requires admin approval
-    role = db.Column(db.String(20), default='viewer', index=True)  # viewer, editor, admin
+    role = db.Column(db.String(20), nullable=False, default='viewer')
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    last_login_at = db.Column(db.DateTime)
 
     def set_password(self, password):
-        """Hash and set the user's password."""
         self.password_hash = generate_password_hash(password)
 
     def check_password(self, password):
-        """Check if the provided password matches the hash."""
         return check_password_hash(self.password_hash, password)
 
+    def has_role(self, min_role):
+        """True if user has at least the requested role."""
+        return ROLE_RANK.get(self.role, 0) >= ROLE_RANK.get(min_role, 99)
+
+    @property
     def is_admin(self):
-        """Check if user has admin role."""
         return self.role == 'admin'
 
+    @property
     def is_editor(self):
-        """Check if user can edit records (editor or admin)."""
-        return self.role in ['editor', 'admin']
-
-    def can_view(self):
-        """Check if user can view records (must be approved)."""
-        return self.is_approved and self.is_active
+        return self.has_role('editor')
 
     def __repr__(self):
-        return f'<User {self.username}>'
+        return f'<User {self.username} ({self.role})>'
+
+
+class AuditLog(db.Model):
+    """Per-action audit trail for who did what."""
+    __tablename__ = 'audit_log'
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='SET NULL'), index=True)
+    action = db.Column(db.String(64), nullable=False, index=True)
+    entity_type = db.Column(db.String(32))
+    entity_id = db.Column(db.Integer)
+    details = db.Column(db.JSON)
+    ip_address = db.Column(db.String(45))
+    user_agent = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+
+    user = db.relationship('User')
 
 
 class RockArt(db.Model):
@@ -131,40 +151,63 @@ class TypeDescription(db.Model):
         return f'<TypeDescription {self.type_name}>'
 
 
-class Orthophoto(db.Model):
-    """Orthophoto/COG map model for managing multiple geospatial overlays."""
-    __tablename__ = 'orthophotos'
+class Tracing(db.Model):
+    """Hand-traced overlay drawn on top of an existing image.
+
+    Stores: high-res composite PNG + transparent overlay PNG + thumbnail on
+    Dropbox; fabric.js JSON for re-editing; tags both at tracing level
+    (global_tags) and per-region (region_tags is a denormalised flat list of
+    the tags used inside `regions`, kept for fast GIN search).
+    """
+    __tablename__ = 'tracings'
 
     id = db.Column(db.Integer, primary_key=True)
-    name = db.Column(db.String(100), unique=True, nullable=False, index=True)
-    dropbox_path = db.Column(db.String(500), nullable=False)
-    description = db.Column(db.Text)
-    is_active = db.Column(db.Boolean, default=True, index=True)
-    file_size_mb = db.Column(db.Float)
-
-    # Optional metadata for faster loading
-    bbox_xmin = db.Column(db.Float)
-    bbox_ymin = db.Column(db.Float)
-    bbox_xmax = db.Column(db.Float)
-    bbox_ymax = db.Column(db.Float)
-
+    image_id = db.Column(db.Integer, db.ForeignKey('images.id', ondelete='CASCADE'))
+    record_id = db.Column(db.Integer, db.ForeignKey('rockart.id', ondelete='CASCADE'),
+                          nullable=False, index=True)
+    composite_path = db.Column(db.String(255), nullable=False)   # original + overlay
+    overlay_path = db.Column(db.String(255))                     # transparent overlay only
+    thumbnail_path = db.Column(db.String(255), nullable=False)
+    fabric_json = db.Column(JSONB)
+    global_tags = db.Column(ARRAY(db.String), default=list)
+    region_tags = db.Column(ARRAY(db.String), default=list)
+    regions = db.Column(JSONB, default=list)                     # [{tag, type, bbox, color}]
+    scale_pixels_per_cm = db.Column(db.Float)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
-    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_by = db.Column(db.Integer, db.ForeignKey('users.id'))
 
-    def __repr__(self):
-        return f'<Orthophoto {self.name}>'
+    record = db.relationship('RockArt', backref=db.backref('tracings', cascade='all, delete-orphan'))
+    image = db.relationship('Image')
+    author = db.relationship('User')
 
     def to_dict(self):
-        """Convert orthophoto to dictionary."""
         return {
             'id': self.id,
-            'name': self.name,
-            'dropbox_path': self.dropbox_path,
-            'description': self.description,
-            'is_active': self.is_active,
-            'file_size_mb': self.file_size_mb,
-            'bbox': [self.bbox_xmin, self.bbox_ymin, self.bbox_xmax, self.bbox_ymax]
-                if all([self.bbox_xmin, self.bbox_ymin, self.bbox_xmax, self.bbox_ymax]) else None,
+            'image_id': self.image_id,
+            'record_id': self.record_id,
+            'composite_path': self.composite_path,
+            'thumbnail_path': self.thumbnail_path,
+            'global_tags': self.global_tags or [],
+            'region_tags': self.region_tags or [],
+            'regions': self.regions or [],
+            'scale_pixels_per_cm': self.scale_pixels_per_cm,
             'created_at': self.created_at.isoformat() if self.created_at else None,
-            'updated_at': self.updated_at.isoformat() if self.updated_at else None
         }
+
+
+class TelegramUser(db.Model):
+    """Authorized Telegram users for the field-capture bot."""
+    __tablename__ = 'telegram_users'
+
+    id = db.Column(db.Integer, primary_key=True)
+    telegram_user_id = db.Column(db.BigInteger, unique=True, nullable=False, index=True)
+    username = db.Column(db.String(64))
+    first_name = db.Column(db.String(64))
+    is_admin = db.Column(db.Boolean, default=False, nullable=False)
+    is_active = db.Column(db.Boolean, default=True, nullable=False)
+    invited_by = db.Column(db.BigInteger)  # telegram_user_id of inviter
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    last_seen_at = db.Column(db.DateTime)
+
+    def __repr__(self):
+        return f'<TelegramUser {self.telegram_user_id} {self.username or self.first_name or ""}>'

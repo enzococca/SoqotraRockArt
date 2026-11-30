@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+
+{% block title %}Tracing #{{ tracing.id }} — {{ tracing.record.site }} {{ tracing.record.motif }}{% endblock %}
+
+{% block content %}
+<nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+        <li class="breadcrumb-item"><a href="{{ url_for('records') }}">Records</a></li>
+        <li class="breadcrumb-item"><a href="{{ url_for('record_detail', record_id=tracing.record_id) }}">{{ tracing.record.site }} {{ tracing.record.motif }}</a></li>
+        <li class="breadcrumb-item"><a href="{{ url_for('tracings_list') }}">Tracings</a></li>
+        <li class="breadcrumb-item active">#{{ tracing.id }}</li>
+    </ol>
+</nav>
+
+<div class="row">
+    <div class="col-lg-8">
+        <img src="{{ tracing.composite_path | tracing_url }}"
+             class="img-fluid border rounded"
+             alt="Tracing #{{ tracing.id }}">
+    </div>
+    <div class="col-lg-4">
+        <div class="card">
+            <div class="card-header">
+                <strong>Tracing #{{ tracing.id }}</strong>
+                <small class="text-muted d-block">
+                    {{ tracing.created_at.strftime('%Y-%m-%d %H:%M') if tracing.created_at }}
+                    {% if tracing.author %}by {{ tracing.author.username }}{% endif %}
+                </small>
+            </div>
+            <div class="card-body">
+                {% if tracing.global_tags %}
+                <p class="mb-2"><strong>Global tags</strong></p>
+                <p>
+                    {% for t in tracing.global_tags %}
+                        <a href="{{ url_for('tracings_list', tag=t) }}" class="badge bg-primary text-decoration-none">{{ t }}</a>
+                    {% endfor %}
+                </p>
+                {% endif %}
+
+                {% if tracing.regions %}
+                <p class="mb-2 mt-3"><strong>Tagged regions</strong></p>
+                <ul class="list-unstyled mb-3">
+                    {% for r in tracing.regions %}
+                    <li>
+                        <a href="{{ url_for('tracings_list', tag=r.tag) }}" class="badge bg-secondary text-decoration-none">{{ r.tag }}</a>
+                        <small class="text-muted">({{ r.type }})</small>
+                    </li>
+                    {% endfor %}
+                </ul>
+                {% endif %}
+
+                {% if tracing.scale_pixels_per_cm %}
+                <p class="small text-muted">Scale: {{ "%.2f"|format(tracing.scale_pixels_per_cm) }} px/cm</p>
+                {% endif %}
+
+                <div class="d-flex gap-2 mt-3">
+                    <a href="{{ url_for('trace_edit', tracing_id=tracing.id) }}" class="btn btn-sm btn-primary">
+                        <i class="bi bi-pencil"></i> Edit
+                    </a>
+                    <form method="POST" action="{{ url_for('tracing_delete', tracing_id=tracing.id) }}"
+                          onsubmit="return confirm('Delete this tracing?');" class="d-inline">
+                        <button class="btn btn-sm btn-outline-danger"><i class="bi bi-trash"></i> Delete</button>
+                    </form>
+                    <a href="{{ url_for('record_detail', record_id=tracing.record_id) }}" class="btn btn-sm btn-outline-secondary ms-auto">
+                        Back to record
+                    </a>
+                </div>
+            </div>
+        </div>
+
+        {% if tracing.image %}
+        <div class="card mt-2">
+            <div class="card-header py-2"><small class="text-muted">Source image</small></div>
+            <div class="card-body py-2">
+                <img src="{{ tracing.image.thumbnail_path | image_url }}" class="img-fluid" alt="">
+            </div>
+        </div>
+        {% endif %}
+    </div>
+</div>
+{% endblock %}

@@ -12,9 +12,10 @@ from io import BytesIO
 from threading import Lock
 
 from config import config
-from models import db, User, RockArt, Image, TypeDescription
-from forms import LoginForm, RegistrationForm, RockArtForm, ImageUploadForm, SearchForm
-from utils import save_uploaded_image, delete_image_files, import_type_descriptions_from_excel
+from models import db, User, RockArt, Image, TypeDescription, Tracing, AuditLog, ROLES, ROLE_RANK
+from functools import wraps
+from forms import LoginForm, RegistrationForm, RockArtForm, ImageUploadForm, SearchForm, TypeDescriptionForm
+from utils import save_uploaded_image, delete_image_files, import_type_descriptions_from_excel, fetch_image_bytes_from_dropbox
 
 # Initialize Flask app
 app = Flask(__name__)
@@ -22,17 +23,6 @@ app = Flask(__name__)
 # Load configuration
 env = os.environ.get('FLASK_ENV', 'development')
 app.config.from_object(config[env])
-
-# Debug: Print Dropbox configuration at startup
-print("=" * 70)
-print("DROPBOX CONFIGURATION AT STARTUP")
-print("=" * 70)
-print(f"Environment: {env}")
-print(f"USE_DROPBOX: {app.config.get('USE_DROPBOX', 'NOT SET')}")
-print(f"DROPBOX_ACCESS_TOKEN: {'SET' if app.config.get('DROPBOX_ACCESS_TOKEN') else 'NOT SET'} ({len(app.config.get('DROPBOX_ACCESS_TOKEN') or '')} chars)")
-print(f"DROPBOX_ORIGINAL_FOLDER: {app.config.get('DROPBOX_ORIGINAL_FOLDER', 'NOT SET')}")
-print(f"DROPBOX_THUMBNAIL_FOLDER: {app.config.get('DROPBOX_THUMBNAIL_FOLDER', 'NOT SET')}")
-print("=" * 70)
 
 # Initialize extensions
 db.init_app(app)
@@ -45,6 +35,42 @@ login_manager.login_message = 'Please log in to access this page.'
 def load_user(user_id):
     """Load user by ID for Flask-Login."""
     return User.query.get(int(user_id))
+
+
+# ----------------------------------------------------------------------------
+# RBAC + audit helpers
+# ----------------------------------------------------------------------------
+def require_role(min_role):
+    """Decorator: only users whose role >= min_role can access the route."""
+    def decorator(view):
+        @wraps(view)
+        @login_required
+        def wrapper(*args, **kwargs):
+            if not getattr(current_user, 'has_role', None) or not current_user.has_role(min_role):
+                flash(f'This action requires "{min_role}" privileges.', 'warning')
+                return redirect(url_for('index'))
+            return view(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+def log_action(action, entity_type=None, entity_id=None, details=None):
+    """Persist an entry in audit_log. Best-effort: never blocks the request."""
+    try:
+        entry = AuditLog(
+            user_id=current_user.id if current_user.is_authenticated else None,
+            action=action,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            details=details,
+            ip_address=(request.headers.get('X-Forwarded-For', request.remote_addr or '')[:45]),
+            user_agent=request.headers.get('User-Agent', '')[:512],
+        )
+        db.session.add(entry)
+        db.session.commit()
+    except Exception as e:
+        print(f'audit_log write failed for {action}: {e}')
+        db.session.rollback()
 
 
 # ============================================================================
@@ -80,14 +106,11 @@ def get_dropbox_temporary_link(dropbox_path):
     # Generate new temporary link
     try:
         import dropbox
-        if app.config.get('DROPBOX_REFRESH_TOKEN'):
-            dbx = dropbox.Dropbox(
-                oauth2_refresh_token=app.config['DROPBOX_REFRESH_TOKEN'],
-                app_key=app.config['DROPBOX_APP_KEY'],
-                app_secret=app.config['DROPBOX_APP_SECRET'],
-            )
-        else:
-            dbx = dropbox.Dropbox(app.config['DROPBOX_ACCESS_TOKEN'])
+        dbx = dropbox.Dropbox(
+            oauth2_refresh_token=app.config['DROPBOX_REFRESH_TOKEN'],
+            app_key=app.config['DROPBOX_APP_KEY'],
+            app_secret=app.config['DROPBOX_APP_SECRET'],
+        )
 
         # Get temporary link (valid for 4 hours)
         result = dbx.files_get_temporary_link(dropbox_path)
@@ -121,15 +144,10 @@ def get_image_url(image_path):
     if not image_path:
         return None
 
-    # Debug logging
-    use_dropbox = app.config.get('USE_DROPBOX', False)
-    print(f"[get_image_url] USE_DROPBOX={use_dropbox}, path={image_path}")
-
     # If Dropbox is not enabled, return local static URL
-    if not use_dropbox:
+    if not app.config.get('USE_DROPBOX', False):
         # Convert backslash to forward slash for web URLs
         web_path = image_path.replace('\\', '/')
-        print(f"[get_image_url] Returning static URL: {web_path}")
         return url_for('static', filename=web_path)
 
     # Extract filename from path (handle both / and \ separators)
@@ -152,12 +170,10 @@ def get_image_url(image_path):
     if temp_url:
         # Use Markup to prevent HTML escaping
         from markupsafe import Markup
-        print(f"[get_image_url] Successfully generated Dropbox URL for {filename}")
         return Markup(temp_url)
     else:
         # Fallback to local static URL if Dropbox API fails
         web_path = image_path.replace('\\', '/')
-        print(f"[get_image_url] Dropbox API failed, falling back to static URL: {web_path}")
         return url_for('static', filename=web_path)
 
 
@@ -183,6 +199,9 @@ def login():
             return redirect(url_for('login'))
 
         login_user(user)
+        user.last_login_at = datetime.now()
+        db.session.commit()
+        log_action('login', entity_type='user', entity_id=user.id)
         flash(f'Welcome back, {user.username}!', 'success')
 
         # Redirect to next page or index
@@ -220,254 +239,16 @@ def logout():
     return redirect(url_for('login'))
 
 
-@app.route('/privacy')
-def privacy():
-    """Privacy policy page for Dropbox app compliance."""
-    return render_template('privacy.html')
-
-
-# ============================================================================
-# ADMIN ROUTES (Admin-only pages)
-# ============================================================================
-
-def admin_required(f):
-    """Decorator for admin-only routes."""
-    from functools import wraps
-    @wraps(f)
-    def decorated_function(*args, **kwargs):
-        if not current_user.is_authenticated or not current_user.is_admin():
-            flash('You need administrator privileges to access this page.', 'danger')
-            return redirect(url_for('index'))
-        return f(*args, **kwargs)
-    return decorated_function
-
-
-@app.route('/admin/users')
-@login_required
-@admin_required
-def admin_users():
-    """Admin panel for managing users."""
-    users = User.query.order_by(User.created_at.desc()).all()
-    return render_template('admin_users.html', users=users)
-
-
-@app.route('/admin/users/<int:user_id>/approve', methods=['POST'])
-@login_required
-@admin_required
-def admin_approve_user(user_id):
-    """Approve a user."""
-    user = User.query.get_or_404(user_id)
-    user.is_approved = True
-    db.session.commit()
-    flash(f'User {user.username} has been approved.', 'success')
-    return redirect(url_for('admin_users'))
-
-
-@app.route('/admin/users/<int:user_id>/reject', methods=['POST'])
-@login_required
-@admin_required
-def admin_reject_user(user_id):
-    """Reject/unapprove a user."""
-    user = User.query.get_or_404(user_id)
-    user.is_approved = False
-    db.session.commit()
-    flash(f'User {user.username} has been unapproved.', 'warning')
-    return redirect(url_for('admin_users'))
-
-
-@app.route('/admin/users/<int:user_id>/role', methods=['POST'])
-@login_required
-@admin_required
-def admin_change_role(user_id):
-    """Change user role."""
-    user = User.query.get_or_404(user_id)
-    new_role = request.form.get('role')
-
-    if new_role not in ['viewer', 'editor', 'admin']:
-        flash('Invalid role.', 'danger')
-        return redirect(url_for('admin_users'))
-
-    user.role = new_role
-    db.session.commit()
-    flash(f'User {user.username} role changed to {new_role}.', 'success')
-    return redirect(url_for('admin_users'))
-
-
-@app.route('/admin/users/<int:user_id>/delete', methods=['POST'])
-@login_required
-@admin_required
-def admin_delete_user(user_id):
-    """Delete a user."""
-    user = User.query.get_or_404(user_id)
-
-    # Prevent deleting yourself
-    if user.id == current_user.id:
-        flash('You cannot delete your own account.', 'danger')
-        return redirect(url_for('admin_users'))
-
-    username = user.username
-    db.session.delete(user)
-    db.session.commit()
-    flash(f'User {username} has been deleted.', 'success')
-    return redirect(url_for('admin_users'))
-
-
-@app.route('/admin/orthophotos')
-@login_required
-@admin_required
-def admin_orthophotos():
-    """Admin panel for managing orthophotos."""
-    from models import Orthophoto
-    orthophotos = Orthophoto.query.order_by(Orthophoto.created_at.desc()).all()
-    return render_template('admin_orthophotos.html', orthophotos=orthophotos)
-
-
-@app.route('/admin/orthophotos/create', methods=['GET', 'POST'])
-@login_required
-@admin_required
-def admin_orthophoto_create():
-    """Create a new orthophoto."""
-    from models import Orthophoto
-
-    if request.method == 'POST':
-        name = request.form.get('name')
-        dropbox_path = request.form.get('dropbox_path')
-        description = request.form.get('description', '')
-        file_size_mb = request.form.get('file_size_mb', type=float)
-
-        # Optional bbox
-        bbox_xmin = request.form.get('bbox_xmin', type=float)
-        bbox_ymin = request.form.get('bbox_ymin', type=float)
-        bbox_xmax = request.form.get('bbox_xmax', type=float)
-        bbox_ymax = request.form.get('bbox_ymax', type=float)
-
-        # Validation
-        if not name or not dropbox_path:
-            flash('Name and Dropbox path are required.', 'danger')
-            return render_template('admin_orthophoto_form.html', orthophoto=None)
-
-        # Check if name already exists
-        existing = Orthophoto.query.filter_by(name=name).first()
-        if existing:
-            flash(f'Orthophoto with name "{name}" already exists.', 'danger')
-            return render_template('admin_orthophoto_form.html', orthophoto=None)
-
-        # Create new orthophoto
-        orthophoto = Orthophoto(
-            name=name,
-            dropbox_path=dropbox_path,
-            description=description,
-            file_size_mb=file_size_mb,
-            bbox_xmin=bbox_xmin,
-            bbox_ymin=bbox_ymin,
-            bbox_xmax=bbox_xmax,
-            bbox_ymax=bbox_ymax,
-            is_active=True
-        )
-
-        db.session.add(orthophoto)
-        db.session.commit()
-        flash(f'Orthophoto "{name}" created successfully.', 'success')
-        return redirect(url_for('admin_orthophotos'))
-
-    return render_template('admin_orthophoto_form.html', orthophoto=None)
-
-
-@app.route('/admin/orthophotos/<int:orthophoto_id>/edit', methods=['GET', 'POST'])
-@login_required
-@admin_required
-def admin_orthophoto_edit(orthophoto_id):
-    """Edit an existing orthophoto."""
-    from models import Orthophoto
-    orthophoto = Orthophoto.query.get_or_404(orthophoto_id)
-
-    if request.method == 'POST':
-        name = request.form.get('name')
-        dropbox_path = request.form.get('dropbox_path')
-        description = request.form.get('description', '')
-        file_size_mb = request.form.get('file_size_mb', type=float)
-
-        # Optional bbox
-        bbox_xmin = request.form.get('bbox_xmin', type=float)
-        bbox_ymin = request.form.get('bbox_ymin', type=float)
-        bbox_xmax = request.form.get('bbox_xmax', type=float)
-        bbox_ymax = request.form.get('bbox_ymax', type=float)
-
-        # Validation
-        if not name or not dropbox_path:
-            flash('Name and Dropbox path are required.', 'danger')
-            return render_template('admin_orthophoto_form.html', orthophoto=orthophoto)
-
-        # Check if name is taken by another orthophoto
-        existing = Orthophoto.query.filter(
-            Orthophoto.name == name,
-            Orthophoto.id != orthophoto_id
-        ).first()
-        if existing:
-            flash(f'Orthophoto with name "{name}" already exists.', 'danger')
-            return render_template('admin_orthophoto_form.html', orthophoto=orthophoto)
-
-        # Update orthophoto
-        orthophoto.name = name
-        orthophoto.dropbox_path = dropbox_path
-        orthophoto.description = description
-        orthophoto.file_size_mb = file_size_mb
-        orthophoto.bbox_xmin = bbox_xmin
-        orthophoto.bbox_ymin = bbox_ymin
-        orthophoto.bbox_xmax = bbox_xmax
-        orthophoto.bbox_ymax = bbox_ymax
-
-        db.session.commit()
-        flash(f'Orthophoto "{name}" updated successfully.', 'success')
-        return redirect(url_for('admin_orthophotos'))
-
-    return render_template('admin_orthophoto_form.html', orthophoto=orthophoto)
-
-
-@app.route('/admin/orthophotos/<int:orthophoto_id>/toggle', methods=['POST'])
-@login_required
-@admin_required
-def admin_orthophoto_toggle(orthophoto_id):
-    """Toggle orthophoto active status."""
-    from models import Orthophoto
-    orthophoto = Orthophoto.query.get_or_404(orthophoto_id)
-    orthophoto.is_active = not orthophoto.is_active
-    db.session.commit()
-
-    status = 'activated' if orthophoto.is_active else 'deactivated'
-    flash(f'Orthophoto "{orthophoto.name}" {status}.', 'success')
-    return redirect(url_for('admin_orthophotos'))
-
-
-@app.route('/admin/orthophotos/<int:orthophoto_id>/delete', methods=['POST'])
-@login_required
-@admin_required
-def admin_orthophoto_delete(orthophoto_id):
-    """Delete an orthophoto."""
-    from models import Orthophoto
-    orthophoto = Orthophoto.query.get_or_404(orthophoto_id)
-
-    name = orthophoto.name
-    db.session.delete(orthophoto)
-    db.session.commit()
-    flash(f'Orthophoto "{name}" deleted successfully.', 'success')
-    return redirect(url_for('admin_orthophotos'))
-
-
 # ============================================================================
 # MAIN ROUTES
 # ============================================================================
 
 @app.route('/')
-def welcome():
-    """Public landing page."""
-    return render_template('welcome.html')
-
-
-@app.route('/dashboard')
-@login_required
 def index():
-    """Home page with dashboard (authenticated users only)."""
+    """Landing page (anonymous) or dashboard (authenticated)."""
+    if not current_user.is_authenticated:
+        return render_template('landing.html')
+
     total_records = RockArt.query.count()
     total_images = Image.query.count()
     recent_records = RockArt.query.order_by(RockArt.created_at.desc()).limit(5).all()
@@ -476,12 +257,6 @@ def index():
                            total_records=total_records,
                            total_images=total_images,
                            recent_records=recent_records)
-
-
-@app.route('/public-viewer')
-def public_viewer():
-    """Public viewer - readonly access to map and records."""
-    return render_template('public_viewer.html')
 
 
 @app.route('/records')
@@ -529,7 +304,7 @@ def record_detail(record_id):
 
 
 @app.route('/record/new', methods=['GET', 'POST'])
-@login_required
+@require_role('editor')
 def record_create():
     """Create a new rock art record."""
     form = RockArtForm()
@@ -559,6 +334,8 @@ def record_create():
 
         db.session.add(record)
         db.session.commit()
+        log_action('record_create', 'record', record.id,
+                   {'site': record.site, 'motif': record.motif})
 
         flash('Record created successfully!', 'success')
         return redirect(url_for('record_detail', record_id=record.id))
@@ -567,7 +344,7 @@ def record_create():
 
 
 @app.route('/record/<int:record_id>/edit', methods=['GET', 'POST'])
-@login_required
+@require_role('editor')
 def record_edit(record_id):
     """Edit an existing rock art record."""
     record = RockArt.query.get_or_404(record_id)
@@ -595,6 +372,8 @@ def record_edit(record_id):
                 flash('Invalid coordinates format', 'warning')
 
         db.session.commit()
+        log_action('record_edit', 'record', record.id,
+                   {'site': record.site, 'motif': record.motif})
         flash('Record updated successfully!', 'success')
         return redirect(url_for('record_detail', record_id=record.id))
 
@@ -609,7 +388,7 @@ def record_edit(record_id):
 
 
 @app.route('/record/<int:record_id>/delete', methods=['POST'])
-@login_required
+@require_role('editor')
 def record_delete(record_id):
     """Delete a rock art record and all associated images."""
     record = RockArt.query.get_or_404(record_id)
@@ -618,9 +397,11 @@ def record_delete(record_id):
     for image in record.images:
         delete_image_files(image.image_path, image.thumbnail_path)
 
+    rec_meta = {'site': record.site, 'motif': record.motif, 'images': len(record.images)}
     # Delete record (cascade will delete image records)
     db.session.delete(record)
     db.session.commit()
+    log_action('record_delete', 'record', record_id, rec_meta)
 
     flash('Record deleted successfully!', 'success')
     return redirect(url_for('records'))
@@ -631,7 +412,7 @@ def record_delete(record_id):
 # ============================================================================
 
 @app.route('/record/<int:record_id>/upload', methods=['POST'])
-@login_required
+@require_role('editor')
 def image_upload(record_id):
     """Upload image to a record."""
     record = RockArt.query.get_or_404(record_id)
@@ -663,6 +444,8 @@ def image_upload(record_id):
         )
         db.session.add(image)
         db.session.commit()
+        log_action('image_upload', 'image', image.id,
+                   {'record_id': record_id, 'filename': original_filename})
 
         if request.is_json:
             return jsonify({'success': True, 'image_id': image.id})
@@ -676,11 +459,12 @@ def image_upload(record_id):
 
 
 @app.route('/image/<int:image_id>/delete', methods=['POST'])
-@login_required
+@require_role('editor')
 def image_delete(image_id):
     """Delete an image."""
     image = Image.query.get_or_404(image_id)
     record_id = image.record_id
+    img_meta = {'record_id': record_id, 'filename': image.original_filename}
 
     # Delete files from filesystem
     delete_image_files(image.image_path, image.thumbnail_path)
@@ -688,6 +472,7 @@ def image_delete(image_id):
     # Delete database record
     db.session.delete(image)
     db.session.commit()
+    log_action('image_delete', 'image', image_id, img_meta)
 
     flash('Image deleted successfully!', 'success')
     return redirect(url_for('record_detail', record_id=record_id))
@@ -702,45 +487,112 @@ def image_view(image_id):
     return render_template('image_viewer.html', image=image, record=record)
 
 
-@app.route('/image/<int:image_id>/download')
-@login_required
-def image_download(image_id):
-    """Download an image file."""
-    image = Image.query.get_or_404(image_id)
-
-    # Check if using Dropbox
-    if app.config.get('USE_DROPBOX'):
-        # Get temporary download link from Dropbox
-        dropbox_path = image.image_path  # This should be the full Dropbox path
-        temp_url = get_dropbox_temporary_link(dropbox_path)
-
-        if temp_url:
-            # Redirect to Dropbox temporary link with download=1 parameter
-            import urllib.parse
-            download_url = temp_url + ('&' if '?' in temp_url else '?') + 'dl=1'
-            return redirect(download_url)
-        else:
-            flash('Failed to generate download link from Dropbox', 'danger')
-            return redirect(url_for('record_detail', record_id=image.record_id))
-    else:
-        # Serve from local static folder
-        import os
-        file_path = os.path.join(app.root_path, image.image_path.lstrip('/'))
-
-        if os.path.exists(file_path):
-            # Get original filename or generate one
-            filename = image.original_filename or f'image_{image.id}.jpg'
-            return send_file(file_path, as_attachment=True, download_name=filename)
-        else:
-            flash('Image file not found', 'danger')
-            return redirect(url_for('record_detail', record_id=image.record_id))
-
-
 # ============================================================================
 # MAP ROUTES
 # ============================================================================
-# Map view moved to COG integration section below (line ~1152)
-# Using new implementation with COG orthophoto support
+
+@app.route('/map')
+@login_required
+def map_view():
+    """Display all records on a map."""
+    # Get records with coordinates
+    records = RockArt.query.filter(
+        RockArt.latitude.isnot(None),
+        RockArt.longitude.isnot(None)
+    ).all()
+
+    # Convert to GeoJSON format
+    features = []
+    for record in records:
+        features.append({
+            'type': 'Feature',
+            'geometry': {
+                'type': 'Point',
+                'coordinates': [record.longitude, record.latitude]
+            },
+            'properties': {
+                'id': record.id,
+                'site': record.site,
+                'motif': record.motif,
+                'type': record.type,
+                'description': record.description[:100] if record.description else ''
+            }
+        })
+
+    geojson = {
+        'type': 'FeatureCollection',
+        'features': features
+    }
+
+    # Check for custom basemap
+    basemap_path = Path(app.static_folder) / 'basemaps' / 'soqotra.tif'
+    has_basemap = basemap_path.exists()
+
+    return render_template('map.html', geojson=geojson, has_basemap=has_basemap)
+
+
+@app.route('/viewer')
+def public_viewer():
+    """Public viewer accessible without login."""
+    # Get all records with coordinates
+    records = RockArt.query.filter(
+        RockArt.latitude.isnot(None),
+        RockArt.longitude.isnot(None)
+    ).all()
+
+    # Convert to GeoJSON
+    features = []
+    for record in records:
+        # Get first image thumbnail URL if exists
+        thumbnail_url = get_image_url(record.images[0].thumbnail_path) if record.images else None
+
+        features.append({
+            'type': 'Feature',
+            'geometry': {
+                'type': 'Point',
+                'coordinates': [record.longitude, record.latitude]
+            },
+            'properties': {
+                'id': record.id,
+                'site': record.site,
+                'motif': record.motif,
+                'panel': record.panel,
+                'groups': record.groups,
+                'type': record.type,
+                'date': record.date.strftime('%Y-%m-%d') if record.date else None,
+                'description': record.description,
+                'image_count': len(record.images),
+                'thumbnail': thumbnail_url
+            }
+        })
+
+    geojson = {
+        'type': 'FeatureCollection',
+        'features': features
+    }
+
+    # Check for basemap
+    basemap_path = Path(app.static_folder) / 'basemaps' / 'soqotra.tif'
+    has_basemap = basemap_path.exists()
+
+    return render_template('public_viewer.html', geojson=geojson, has_basemap=has_basemap)
+
+
+@app.route('/map/3d')
+@login_required
+def map_3d_view():
+    """Cesium-based 3D viewer.
+
+    Reads from /api/records/geojson client-side. Optional CESIUM_ION_TOKEN
+    env var unlocks Cesium World Terrain and Ion-hosted assets; without it the
+    viewer still works with OSM imagery on the ellipsoid (no terrain).
+    """
+    return render_template(
+        'map_3d.html',
+        cesium_token=os.environ.get('CESIUM_ION_TOKEN', ''),
+        ion_terrain_asset_id=os.environ.get('CESIUM_ION_TERRAIN_ASSET_ID', ''),
+        ion_imagery_asset_id=os.environ.get('CESIUM_ION_IMAGERY_ASSET_ID', ''),
+    )
 
 
 @app.route('/api/records/geojson')
@@ -774,7 +626,7 @@ def api_records_geojson():
 # ============================================================================
 
 @app.route('/upload/geopackage', methods=['GET', 'POST'])
-@login_required
+@require_role('editor')
 def upload_geopackage():
     """Upload GeoPackage file to import coordinates."""
     if request.method == 'POST':
@@ -814,8 +666,8 @@ def upload_geopackage():
             errors = []
 
             for idx, row in gdf.iterrows():
-                # Try to match by PtID, ptd, or motif field
-                pt_id = row.get('PtID') or row.get('ptd') or row.get('motif') or row.get('Motif')
+                # Try to match by PtID or motif field
+                pt_id = row.get('PtID') or row.get('motif') or row.get('Motif')
                 site = row.get('site') or row.get('Site')
 
                 if not pt_id:
@@ -860,7 +712,7 @@ def upload_geopackage():
 
 
 @app.route('/upload/basemap', methods=['GET', 'POST'])
-@login_required
+@require_role('editor')
 def upload_basemap():
     """Upload basemap (GeoTIFF, GeoPackage, or georeferenced image)."""
     if request.method == 'POST':
@@ -959,15 +811,32 @@ def export_excel():
                 worksheet.write(row_num, 6, record.date.strftime('%Y-%m-%d') if record.date else '')
                 worksheet.write(row_num, 7, record.description or '', text_format)
 
-                # Insert thumbnail if it exists
-                thumbnail_path = Path(app.static_folder) / image.thumbnail_path
-                if thumbnail_path.exists():
-                    worksheet.set_row(row_num, 150)  # Set row height for image
-                    try:
-                        worksheet.insert_image(row_num, 8, str(thumbnail_path),
-                                               {'x_scale': 0.75, 'y_scale': 0.75})
-                    except Exception as e:
-                        print(f"Error inserting image: {e}")
+                # Insert thumbnail (from Dropbox in production, local fs in dev)
+                thumb_inserted = False
+                if app.config.get('USE_DROPBOX', False):
+                    thumb_bytes = fetch_image_bytes_from_dropbox(image.thumbnail_path)
+                    if thumb_bytes:
+                        worksheet.set_row(row_num, 150)
+                        try:
+                            worksheet.insert_image(
+                                row_num, 8, image.thumbnail_path,
+                                {'image_data': BytesIO(thumb_bytes),
+                                 'x_scale': 0.75, 'y_scale': 0.75},
+                            )
+                            thumb_inserted = True
+                        except Exception as e:
+                            print(f"Error inserting thumbnail from Dropbox: {e}")
+                if not thumb_inserted:
+                    local = Path(app.static_folder) / image.thumbnail_path.replace('\\', '/')
+                    if local.exists():
+                        worksheet.set_row(row_num, 150)
+                        try:
+                            worksheet.insert_image(
+                                row_num, 8, str(local),
+                                {'x_scale': 0.75, 'y_scale': 0.75},
+                            )
+                        except Exception as e:
+                            print(f"Error inserting thumbnail from local fs: {e}")
 
                 row_num += 1
         else:
@@ -1067,15 +936,24 @@ def export_record_pdf(record_id):
             story.append(Spacer(1, 0.2*inch))
 
             for img in record.images:
-                img_path = Path(app.static_folder) / img.image_path
-                if img_path.exists():
-                    try:
-                        rl_img = RLImage(str(img_path), width=5*inch, height=3.5*inch)
-                        story.append(rl_img)
-                        story.append(Paragraph(f'<i>{img.original_filename}</i>', styles['Italic']))
-                        story.append(Spacer(1, 0.2*inch))
-                    except:
-                        pass
+                img_source = None
+                if app.config.get('USE_DROPBOX', False):
+                    data = fetch_image_bytes_from_dropbox(img.image_path)
+                    if data:
+                        img_source = BytesIO(data)
+                if img_source is None:
+                    local = Path(app.static_folder) / img.image_path.replace('\\', '/')
+                    if local.exists():
+                        img_source = str(local)
+                if img_source is None:
+                    continue
+                try:
+                    rl_img = RLImage(img_source, width=5*inch, height=3.5*inch)
+                    story.append(rl_img)
+                    story.append(Paragraph(f'<i>{img.original_filename}</i>', styles['Italic']))
+                    story.append(Spacer(1, 0.2*inch))
+                except Exception as e:
+                    print(f"PDF image insert failed for image {img.id}: {e}")
 
         # Build PDF
         doc.build(story)
@@ -1139,13 +1017,25 @@ def translate_record(record_id):
 
 
 # ============================================================================
-# DATABASE MANAGEMENT ROUTES
+# DATABASE MANAGEMENT ROUTES (SQLite-only legacy — disabled on Postgres)
 # ============================================================================
+
+def _sqlite_only_guard():
+    """Return a redirect response if the active DB is not SQLite, else None."""
+    if not app.config['SQLALCHEMY_DATABASE_URI'].startswith('sqlite:'):
+        flash('Database management (switch / upload / create) is only available '
+              'in local SQLite mode.', 'info')
+        return redirect(url_for('index'))
+    return None
+
 
 @app.route('/databases')
 @login_required
 def list_databases():
     """List all available databases."""
+    guard = _sqlite_only_guard()
+    if guard is not None:
+        return guard
     db_dir = Path(app.config['SQLALCHEMY_DATABASE_URI'].replace('sqlite:///', '').replace('/rockart.db', ''))
     databases = []
 
@@ -1165,6 +1055,9 @@ def list_databases():
 @login_required
 def switch_database():
     """Switch to a different database."""
+    guard = _sqlite_only_guard()
+    if guard is not None:
+        return guard
     db_name = request.form.get('db_name')
 
     if not db_name:
@@ -1204,6 +1097,9 @@ def switch_database():
 @login_required
 def upload_database():
     """Upload an existing database file."""
+    guard = _sqlite_only_guard()
+    if guard is not None:
+        return guard
     if request.method == 'POST':
         if 'file' not in request.files:
             flash('No file selected', 'danger')
@@ -1266,6 +1162,9 @@ def upload_database():
 @login_required
 def create_database():
     """Create a new empty database."""
+    guard = _sqlite_only_guard()
+    if guard is not None:
+        return guard
     if request.method == 'POST':
         db_name = request.form.get('db_name')
 
@@ -1356,6 +1255,156 @@ def create_database():
 # API ROUTES
 # ============================================================================
 
+# ============================================================================
+# ADMIN: USER MANAGEMENT + AUDIT LOG
+# ============================================================================
+
+@app.route('/admin/users', methods=['GET'])
+@require_role('admin')
+def admin_users():
+    users = User.query.order_by(User.role.desc(), User.username).all()
+    # Per-user activity counts
+    counts = dict(
+        db.session.query(AuditLog.user_id, db.func.count(AuditLog.id))
+        .group_by(AuditLog.user_id).all()
+    )
+    return render_template('admin_users.html', users=users, counts=counts, roles=ROLES)
+
+
+@app.route('/admin/users/<int:user_id>/role', methods=['POST'])
+@require_role('admin')
+def admin_user_role(user_id):
+    user = User.query.get_or_404(user_id)
+    new_role = request.form.get('role', '').strip()
+    if new_role not in ROLES:
+        flash(f'Invalid role: {new_role}', 'danger')
+        return redirect(url_for('admin_users'))
+    if user.id == current_user.id and new_role != 'admin':
+        flash("You can't demote yourself.", 'warning')
+        return redirect(url_for('admin_users'))
+    old_role = user.role
+    user.role = new_role
+    db.session.commit()
+    log_action('user_role_change', 'user', user.id,
+               {'username': user.username, 'old_role': old_role, 'new_role': new_role})
+    flash(f'{user.username}: role changed {old_role} → {new_role}', 'success')
+    return redirect(url_for('admin_users'))
+
+
+@app.route('/admin/users/<int:user_id>/toggle_active', methods=['POST'])
+@require_role('admin')
+def admin_user_toggle(user_id):
+    user = User.query.get_or_404(user_id)
+    if user.id == current_user.id:
+        flash("You can't deactivate yourself.", 'warning')
+        return redirect(url_for('admin_users'))
+    user.is_active = not user.is_active
+    db.session.commit()
+    log_action('user_toggle_active', 'user', user.id,
+               {'username': user.username, 'is_active': user.is_active})
+    flash(
+        f'{user.username} { "re-activated" if user.is_active else "deactivated" }.',
+        'success' if user.is_active else 'warning',
+    )
+    return redirect(url_for('admin_users'))
+
+
+@app.route('/admin/audit')
+@require_role('admin')
+def admin_audit():
+    page = request.args.get('page', 1, type=int)
+    user_filter = request.args.get('user', '').strip()
+    action_filter = request.args.get('action', '').strip()
+    q = AuditLog.query
+    if user_filter.isdigit():
+        q = q.filter(AuditLog.user_id == int(user_filter))
+    if action_filter:
+        q = q.filter(AuditLog.action == action_filter)
+    pagination = q.order_by(AuditLog.created_at.desc()).paginate(
+        page=page, per_page=50, error_out=False
+    )
+    distinct_actions = [r[0] for r in db.session.query(AuditLog.action).distinct().order_by(AuditLog.action).all()]
+    users = User.query.order_by(User.username).all()
+    return render_template(
+        'admin_audit.html',
+        pagination=pagination,
+        actions=distinct_actions,
+        users=users,
+        user_filter=user_filter,
+        action_filter=action_filter,
+    )
+
+
+@app.route('/api/stats')
+@login_required
+def api_stats():
+    """Aggregates for the dashboard charts."""
+    by_site = dict(
+        db.session.query(RockArt.site, db.func.count(RockArt.id))
+        .group_by(RockArt.site).order_by(db.func.count(RockArt.id).desc()).all()
+    )
+    by_type_raw = (
+        db.session.query(RockArt.type, db.func.count(RockArt.id))
+        .group_by(RockArt.type).order_by(db.func.count(RockArt.id).desc()).all()
+    )
+    by_type = {(t or '— untyped'): c for t, c in by_type_raw}
+
+    with_coords = db.session.query(db.func.count(RockArt.id)).filter(
+        RockArt.latitude.isnot(None), RockArt.longitude.isnot(None)
+    ).scalar()
+
+    # Tracings tag cloud (top 12)
+    tag_cloud = []
+    try:
+        rows = db.session.execute(db.text("""
+            SELECT t, COUNT(*) AS c FROM (
+                SELECT unnest(global_tags) AS t FROM tracings
+                UNION ALL
+                SELECT unnest(region_tags) AS t FROM tracings
+            ) s
+            WHERE t IS NOT NULL AND t <> ''
+            GROUP BY t ORDER BY c DESC LIMIT 12
+        """)).fetchall()
+        tag_cloud = [{'tag': r[0], 'count': r[1]} for r in rows]
+    except Exception:
+        pass
+
+    # Activity timeline (last 30 days, by day)
+    timeline = []
+    try:
+        rows = db.session.execute(db.text("""
+            SELECT DATE(created_at) AS d, COUNT(*) AS c
+            FROM rockart
+            WHERE created_at >= NOW() - INTERVAL '60 days'
+            GROUP BY DATE(created_at)
+            ORDER BY d
+        """)).fetchall()
+        timeline = [{'day': r[0].isoformat() if r[0] else None, 'count': r[1]} for r in rows]
+    except Exception:
+        pass
+
+    total_records = RockArt.query.count()
+    total_images = Image.query.count()
+    total_tracings = Tracing.query.count()
+    total_types = TypeDescription.query.count()
+    total_sites = db.session.query(RockArt.site).distinct().count()
+
+    return jsonify({
+        'totals': {
+            'records': total_records,
+            'images': total_images,
+            'tracings': total_tracings,
+            'types': total_types,
+            'sites': total_sites,
+            'with_coords': with_coords,
+        },
+        'by_site': by_site,
+        'by_type': by_type,
+        'tag_cloud': tag_cloud,
+        'timeline': timeline,
+    })
+
+
 @app.route('/api/types/<type_name>/description')
 @login_required
 def api_type_description(type_name):
@@ -1367,200 +1416,344 @@ def api_type_description(type_name):
 
 
 # ============================================================================
-# MAP AND COG ENDPOINTS
+# TRACING (drawing overlay) ROUTES
 # ============================================================================
 
-@app.route('/map')
-@login_required
-def map_view():
-    """Display map with COG orthophoto and rock art points."""
-    return render_template('map.html', title='Map View')
+import base64
+
+DROPBOX_TRACING_FOLDER = '/Soqotra/ROCKART DATABASE/tracings'
+DROPBOX_TRACING_THUMB_FOLDER = '/Soqotra/ROCKART DATABASE/tracings_thumbs'
 
 
-@app.route('/map-simple')
-@login_required
-def map_simple():
-    """Display simple map without COG (for debugging)."""
-    return render_template('map_simple.html', title='Map View (Simple)')
+def _upload_tracing_assets(composite_b64, overlay_b64, base_filename):
+    """Upload composite PNG, overlay PNG and a JPEG thumb to Dropbox.
 
+    Returns (composite_rel, overlay_rel, thumb_rel) DB-style relative paths.
+    """
+    from PIL import Image as PILImage
+    composite_bytes = base64.b64decode(composite_b64.split(',', 1)[-1])
+    overlay_bytes = base64.b64decode(overlay_b64.split(',', 1)[-1]) if overlay_b64 else None
 
-@app.route('/api/cog-url')
-def get_cog_url():
-    """Return COG URL from Dropbox."""
-    # For now, use direct Dropbox link (will be configurable via env var)
-    cog_url = os.getenv('DROPBOX_COG_URL')
+    # Build a thumbnail from the composite
+    with PILImage.open(BytesIO(composite_bytes)) as img:
+        if img.mode != 'RGB':
+            img = img.convert('RGB')
+        thumb = img.copy()
+        thumb.thumbnail((200, 200), PILImage.Resampling.LANCZOS)
+        out = BytesIO()
+        thumb.save(out, 'JPEG', quality=85)
+        thumb_bytes = out.getvalue()
 
-    if not cog_url:
-        # Fallback: try to get temporary Dropbox link
-        try:
-            if os.getenv('USE_DROPBOX') == 'true':
-                dropbox_path = '/tiles/orthophoto_shp042_cog.tif'
-                temp_link = get_dropbox_temporary_link(dropbox_path)
-                if temp_link:
-                    return jsonify({'url': temp_link})
-        except Exception as e:
-            print(f"Error getting COG URL: {e}")
+    composite_name = f'{base_filename}.png'
+    overlay_name = f'{base_filename}_overlay.png'
+    thumb_name = f'{base_filename}.jpg'
 
-        return jsonify({'error': 'COG URL not configured'}), 500
-
-    return jsonify({'url': cog_url})
-
-
-@app.route('/api/points')
-def get_points():
-    """Return all rock art points with coordinates as GeoJSON."""
-    records = RockArt.query.filter(
-        RockArt.latitude.isnot(None),
-        RockArt.longitude.isnot(None)
-    ).all()
-
-    features = []
-    for record in records:
-        # Get images for this record - return raw paths for lazy loading
-        images_data = []
-        for img in record.images[:5]:  # Limit to first 5 images for performance
-            images_data.append({
-                'id': img.id,
-                'thumbnail_path': img.thumbnail_path,  # Raw path - will be converted client-side
-                'image_path': img.image_path,  # Raw path - will be converted client-side
-                'download_url': url_for('image_download', image_id=img.id, _external=False)
-            })
-
-        feature = {
-            'type': 'Feature',
-            'geometry': {
-                'type': 'Point',
-                'coordinates': [record.longitude, record.latitude]
-            },
-            'properties': {
-                'id': record.id,
-                'site': record.site,
-                'motif': record.motif,
-                'panel': record.panel,
-                'groups': record.groups,
-                'type': record.type,
-                'description': record.description,
-                'date': record.date.strftime('%Y-%m-%d') if record.date else None,
-                'image_count': len(record.images),
-                'images': images_data
-            }
-        }
-        features.append(feature)
-
-    geojson = {
-        'type': 'FeatureCollection',
-        'features': features
-    }
-
-    return jsonify(geojson)
-
-
-@app.route('/api/image-url')
-def get_api_image_url():
-    """Convert image path to Dropbox URL - for lazy loading images in map popups."""
-    path = request.args.get('path', '')
-    if not path:
-        return jsonify({'error': 'No path provided'}), 400
-
-    # Use the existing get_image_url helper function
-    url = get_image_url(path)
-
-    if url:
-        return jsonify({'url': str(url)})
+    if app.config.get('USE_DROPBOX', False):
+        import dropbox
+        dbx = dropbox.Dropbox(
+            oauth2_refresh_token=app.config['DROPBOX_REFRESH_TOKEN'],
+            app_key=app.config['DROPBOX_APP_KEY'],
+            app_secret=app.config['DROPBOX_APP_SECRET'],
+        )
+        mode = dropbox.files.WriteMode('overwrite')
+        dbx.files_upload(composite_bytes, f'{DROPBOX_TRACING_FOLDER}/{composite_name}', mode=mode)
+        if overlay_bytes:
+            dbx.files_upload(overlay_bytes, f'{DROPBOX_TRACING_FOLDER}/{overlay_name}', mode=mode)
+        dbx.files_upload(thumb_bytes, f'{DROPBOX_TRACING_THUMB_FOLDER}/{thumb_name}', mode=mode)
     else:
-        return jsonify({'error': 'Failed to generate URL'}), 500
+        # Local fallback for dev
+        local_orig = Path(app.static_folder) / 'tracings'
+        local_thumb = Path(app.static_folder) / 'tracings_thumbs'
+        local_orig.mkdir(parents=True, exist_ok=True)
+        local_thumb.mkdir(parents=True, exist_ok=True)
+        (local_orig / composite_name).write_bytes(composite_bytes)
+        if overlay_bytes:
+            (local_orig / overlay_name).write_bytes(overlay_bytes)
+        (local_thumb / thumb_name).write_bytes(thumb_bytes)
+
+    return (
+        f'tracings/{composite_name}',
+        f'tracings/{overlay_name}' if overlay_bytes else None,
+        f'tracings_thumbs/{thumb_name}',
+    )
 
 
-@app.route('/api/cog-proxy')
-def cog_proxy():
-    """Proxy COG requests from Dropbox using API temporary links."""
-    import requests
-    from flask import Response, request as flask_request
+def _delete_tracing_assets(tracing):
+    """Best-effort: remove the tracing's files from Dropbox (or local fs)."""
+    if app.config.get('USE_DROPBOX', False):
+        import dropbox
+        dbx = dropbox.Dropbox(
+            oauth2_refresh_token=app.config['DROPBOX_REFRESH_TOKEN'],
+            app_key=app.config['DROPBOX_APP_KEY'],
+            app_secret=app.config['DROPBOX_APP_SECRET'],
+        )
+        for rel in (tracing.composite_path, tracing.overlay_path, tracing.thumbnail_path):
+            if not rel:
+                continue
+            filename = rel.replace('\\', '/').split('/')[-1]
+            folder = (
+                DROPBOX_TRACING_THUMB_FOLDER
+                if 'tracings_thumbs' in rel
+                else DROPBOX_TRACING_FOLDER
+            )
+            try:
+                dbx.files_delete_v2(f'{folder}/{filename}')
+            except Exception as e:
+                print(f'Tracing file delete skipped for {filename}: {e}')
 
-    # Path to COG file in Dropbox
-    cog_dropbox_path = '/Soqotra/tiles/orthophoto_shp042_final.tif'
 
-    # Get temporary link from Dropbox API (supports range requests better than shared links)
-    cog_url = get_dropbox_temporary_link(cog_dropbox_path)
+def _tracing_image_url(rel_path):
+    """Return a URL for a tracing asset using the same Dropbox-or-local logic
+    as get_image_url, but routed to the tracings folders."""
+    if not rel_path:
+        return None
+    if not app.config.get('USE_DROPBOX', False):
+        return url_for('static', filename=rel_path.replace('\\', '/'))
+    filename = rel_path.replace('\\', '/').split('/')[-1]
+    folder = (
+        DROPBOX_TRACING_THUMB_FOLDER
+        if 'tracings_thumbs' in rel_path
+        else DROPBOX_TRACING_FOLDER
+    )
+    temp = get_dropbox_temporary_link(f'{folder}/{filename}')
+    if temp:
+        from markupsafe import Markup
+        return Markup(temp)
+    return url_for('static', filename=rel_path.replace('\\', '/'))
 
-    if not cog_url:
-        print(f"ERROR: Could not generate Dropbox temporary link for {cog_dropbox_path}")
-        return jsonify({'error': 'Failed to get COG from Dropbox. Check DROPBOX_ACCESS_TOKEN.'}), 503
 
-    # Get range header from client request (for COG byte-range requests)
-    range_header = flask_request.headers.get('Range')
+app.jinja_env.filters['tracing_url'] = _tracing_image_url
 
-    headers = {}
-    if range_header:
-        headers['Range'] = range_header
 
-    print(f"COG Proxy: Using temporary link (Range: {range_header})")
+@app.route('/record/<int:record_id>/image/<int:image_id>/trace', methods=['GET', 'POST'])
+@require_role('editor')
+def trace_image(record_id, image_id):
+    """Editor for creating a tracing on top of a record image."""
+    record = RockArt.query.get_or_404(record_id)
+    image = Image.query.get_or_404(image_id)
+    if image.record_id != record_id:
+        flash('Image does not belong to this record.', 'danger')
+        return redirect(url_for('record_detail', record_id=record_id))
 
-    try:
-        # Stream from Dropbox
-        response = requests.get(cog_url, headers=headers, stream=True, timeout=30)
+    if request.method == 'POST':
+        data = request.get_json(silent=True) or {}
+        composite_b64 = data.get('composite_png')
+        if not composite_b64:
+            return jsonify({'error': 'composite_png missing'}), 400
+        overlay_b64 = data.get('overlay_png')
+        global_tags = [t.strip() for t in (data.get('global_tags') or []) if t and t.strip()]
+        regions = data.get('regions') or []
+        region_tags = sorted({(r.get('tag') or '').strip() for r in regions if r.get('tag')})
+        region_tags = [t for t in region_tags if t]
 
-        print(f"COG Proxy: Dropbox response status: {response.status_code}")
-
-        # Check if Dropbox returned an error
-        if response.status_code >= 400:
-            error_text = response.text[:200] if response.text else "No error details"
-            print(f"COG Proxy: Dropbox error: {response.status_code} - {error_text}")
-            return jsonify({
-                'error': f'Dropbox returned {response.status_code}',
-                'details': error_text
-            }), 503
-
-        # Create response with CORS headers
-        def generate():
-            for chunk in response.iter_content(chunk_size=8192):
-                if chunk:
-                    yield chunk
-
-        flask_response = Response(
-            generate(),
-            status=response.status_code,
-            content_type=response.headers.get('Content-Type', 'image/tiff')
+        ts = datetime.now().strftime('%Y%m%dT%H%M%S')
+        base_filename = f'tracing_{record_id}_{image_id}_{ts}'
+        composite_rel, overlay_rel, thumb_rel = _upload_tracing_assets(
+            composite_b64, overlay_b64, base_filename
         )
 
-        # Add CORS headers
-        flask_response.headers['Access-Control-Allow-Origin'] = '*'
-        flask_response.headers['Access-Control-Allow-Methods'] = 'GET, OPTIONS'
-        flask_response.headers['Access-Control-Allow-Headers'] = 'Range'
-        flask_response.headers['Access-Control-Expose-Headers'] = 'Content-Range, Content-Length, Accept-Ranges'
+        tracing = Tracing(
+            image_id=image_id,
+            record_id=record_id,
+            composite_path=composite_rel,
+            overlay_path=overlay_rel,
+            thumbnail_path=thumb_rel,
+            fabric_json=data.get('fabric_json'),
+            global_tags=global_tags,
+            region_tags=region_tags,
+            regions=regions,
+            scale_pixels_per_cm=data.get('scale_pixels_per_cm'),
+            created_by=current_user.id,
+        )
+        db.session.add(tracing)
+        db.session.commit()
+        return jsonify({
+            'ok': True,
+            'tracing_id': tracing.id,
+            'redirect': url_for('tracing_detail', tracing_id=tracing.id),
+        })
 
-        # Copy important headers from Dropbox response
-        if 'Content-Range' in response.headers:
-            flask_response.headers['Content-Range'] = response.headers['Content-Range']
-        if 'Content-Length' in response.headers:
-            flask_response.headers['Content-Length'] = response.headers['Content-Length']
-        if 'Accept-Ranges' in response.headers:
-            flask_response.headers['Accept-Ranges'] = response.headers['Accept-Ranges']
-
-        return flask_response
-
-    except requests.exceptions.Timeout:
-        print("COG Proxy: Request to Dropbox timed out")
-        return jsonify({'error': 'Request to Dropbox timed out'}), 503
-    except requests.exceptions.RequestException as e:
-        print(f"COG Proxy: Request error: {e}")
-        return jsonify({'error': f'Failed to fetch from Dropbox: {str(e)}'}), 503
-    except Exception as e:
-        print(f"COG Proxy: Unexpected error: {e}")
-        import traceback
-        traceback.print_exc()
-        return jsonify({'error': str(e)}), 500
+    # GET: render editor — template uses the `image_url` Jinja filter on image.image_path
+    return render_template(
+        'trace_editor.html',
+        record=record,
+        image=image,
+        existing=None,
+    )
 
 
-@app.route('/api/cog-proxy', methods=['OPTIONS'])
-def cog_proxy_options():
-    """Handle CORS preflight for COG proxy."""
-    from flask import Response
-    response = Response()
-    response.headers['Access-Control-Allow-Origin'] = '*'
-    response.headers['Access-Control-Allow-Methods'] = 'GET, OPTIONS'
-    response.headers['Access-Control-Allow-Headers'] = 'Range'
-    return response
+@app.route('/tracing/<int:tracing_id>/edit', methods=['GET', 'POST'])
+@require_role('editor')
+def trace_edit(tracing_id):
+    """Re-open an existing tracing in the editor (loads its fabric_json)."""
+    tracing = Tracing.query.get_or_404(tracing_id)
+    record = tracing.record
+    image = tracing.image
+    if request.method == 'POST':
+        data = request.get_json(silent=True) or {}
+        composite_b64 = data.get('composite_png')
+        if not composite_b64:
+            return jsonify({'error': 'composite_png missing'}), 400
+        overlay_b64 = data.get('overlay_png')
+        global_tags = [t.strip() for t in (data.get('global_tags') or []) if t and t.strip()]
+        regions = data.get('regions') or []
+        region_tags = sorted({(r.get('tag') or '').strip() for r in regions if r.get('tag')})
+        region_tags = [t for t in region_tags if t]
+
+        # Reuse the same base filename root so Dropbox keeps a single artefact set
+        base_filename = tracing.composite_path.rsplit('/', 1)[-1].rsplit('.', 1)[0]
+        composite_rel, overlay_rel, thumb_rel = _upload_tracing_assets(
+            composite_b64, overlay_b64, base_filename
+        )
+
+        tracing.composite_path = composite_rel
+        tracing.overlay_path = overlay_rel
+        tracing.thumbnail_path = thumb_rel
+        tracing.fabric_json = data.get('fabric_json')
+        tracing.global_tags = global_tags
+        tracing.region_tags = region_tags
+        tracing.regions = regions
+        tracing.scale_pixels_per_cm = data.get('scale_pixels_per_cm')
+        db.session.commit()
+        return jsonify({'ok': True, 'tracing_id': tracing.id,
+                        'redirect': url_for('tracing_detail', tracing_id=tracing.id)})
+
+    return render_template('trace_editor.html', record=record, image=image, existing=tracing)
+
+
+@app.route('/tracing/<int:tracing_id>')
+@login_required
+def tracing_detail(tracing_id):
+    tracing = Tracing.query.get_or_404(tracing_id)
+    return render_template('tracing_detail.html', tracing=tracing)
+
+
+@app.route('/tracing/<int:tracing_id>/delete', methods=['POST'])
+@require_role('editor')
+def tracing_delete(tracing_id):
+    tracing = Tracing.query.get_or_404(tracing_id)
+    record_id = tracing.record_id
+    _delete_tracing_assets(tracing)
+    db.session.delete(tracing)
+    db.session.commit()
+    flash('Tracing deleted.', 'success')
+    return redirect(url_for('record_detail', record_id=record_id))
+
+
+@app.route('/tracings')
+@login_required
+def tracings_list():
+    """List/search tracings by tag (matches both global_tags and region_tags)."""
+    tag = (request.args.get('tag') or '').strip()
+    page = request.args.get('page', 1, type=int)
+    query = Tracing.query
+    if tag:
+        # Postgres: tag in either array
+        query = query.filter(
+            db.or_(
+                Tracing.global_tags.any(tag),
+                Tracing.region_tags.any(tag),
+            )
+        )
+    pagination = query.order_by(Tracing.created_at.desc()).paginate(
+        page=page, per_page=24, error_out=False
+    )
+    return render_template('tracings_list.html', pagination=pagination, tag=tag)
+
+
+@app.route('/api/tracings/tags')
+@login_required
+def api_tracings_tags():
+    """Return the distinct list of tags used across all tracings (for autocomplete)."""
+    rows = db.session.execute(db.text("""
+        SELECT DISTINCT t FROM (
+            SELECT unnest(global_tags) AS t FROM tracings
+            UNION
+            SELECT unnest(region_tags) AS t FROM tracings
+        ) s
+        WHERE t IS NOT NULL AND t <> ''
+        ORDER BY t
+    """)).fetchall()
+    return jsonify([r[0] for r in rows])
+
+
+# ============================================================================
+# TYPE DESCRIPTIONS CRUD
+# ============================================================================
+
+@app.route('/types')
+@login_required
+def types_list():
+    """List all type descriptions, ordered alphabetically."""
+    types = TypeDescription.query.order_by(TypeDescription.type_name).all()
+    # Count records per type for context
+    counts = dict(
+        db.session.query(RockArt.type, db.func.count(RockArt.id))
+        .group_by(RockArt.type)
+        .all()
+    )
+    return render_template('types_list.html', types=types, counts=counts)
+
+
+@app.route('/types/new', methods=['GET', 'POST'])
+@require_role('editor')
+def type_create():
+    form = TypeDescriptionForm()
+    if form.validate_on_submit():
+        if TypeDescription.query.filter_by(type_name=form.type_name.data).first():
+            flash(f'Type "{form.type_name.data}" already exists.', 'warning')
+        else:
+            t = TypeDescription(
+                type_name=form.type_name.data,
+                description=form.description.data,
+            )
+            db.session.add(t)
+            db.session.commit()
+            flash(f'Type "{t.type_name}" created.', 'success')
+            return redirect(url_for('types_list'))
+    return render_template('type_form.html', form=form, type=None, title='New Type')
+
+
+@app.route('/types/<int:type_id>/edit', methods=['GET', 'POST'])
+@require_role('editor')
+def type_edit(type_id):
+    t = TypeDescription.query.get_or_404(type_id)
+    old_name = t.type_name
+    form = TypeDescriptionForm(obj=t)
+    if form.validate_on_submit():
+        # Detect rename collision
+        new_name = form.type_name.data
+        if new_name != old_name and TypeDescription.query.filter_by(type_name=new_name).first():
+            flash(f'Type "{new_name}" already exists.', 'warning')
+        else:
+            t.type_name = new_name
+            t.description = form.description.data
+            db.session.commit()
+            # Cascade rename onto rockart.type so existing records keep working
+            if new_name != old_name:
+                RockArt.query.filter_by(type=old_name).update({'type': new_name})
+                db.session.commit()
+            flash(f'Type "{t.type_name}" updated.', 'success')
+            return redirect(url_for('types_list'))
+    return render_template('type_form.html', form=form, type=t, title=f'Edit "{t.type_name}"')
+
+
+@app.route('/types/<int:type_id>/delete', methods=['POST'])
+@require_role('editor')
+def type_delete(type_id):
+    t = TypeDescription.query.get_or_404(type_id)
+    in_use = RockArt.query.filter_by(type=t.type_name).count()
+    if in_use:
+        flash(
+            f'Cannot delete "{t.type_name}" — still used by {in_use} record(s). '
+            'Reassign or clear the type field on those records first.',
+            'danger',
+        )
+        return redirect(url_for('types_list'))
+    db.session.delete(t)
+    db.session.commit()
+    flash(f'Type "{t.type_name}" deleted.', 'success')
+    return redirect(url_for('types_list'))
 
 
 # ============================================================================

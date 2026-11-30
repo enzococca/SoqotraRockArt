@@ -1,0 +1,124 @@
+{% extends "base.html" %}
+
+{% block title %}{{ 'Edit' if existing else 'New' }} Tracing — {{ record.site }} {{ record.motif }}{% endblock %}
+
+{% block extra_head %}
+<style>
+    .trace-toolbar { padding: 0.5rem; background: #2a2a2a; color: white; border-radius: 6px; }
+    .trace-toolbar .btn { background: #444; border: 1px solid #555; color: white; }
+    .trace-toolbar .btn.active { background: #0d6efd; border-color: #0d6efd; }
+    .trace-toolbar .btn:hover { background: #555; }
+    .trace-toolbar input[type=color] { width: 38px; height: 32px; padding: 0; border: 1px solid #555; cursor: pointer; }
+    .trace-toolbar input[type=range] { width: 100px; vertical-align: middle; }
+    .trace-toolbar label { color: #ccc; margin-right: 0.25rem; }
+    .canvas-wrap {
+        background: repeating-conic-gradient(#eee 0% 25%, #fff 0% 50%) 50% / 20px 20px;
+        border: 1px solid #ccc;
+        overflow: auto;
+        max-height: 80vh;
+    }
+    .region-list { max-height: 30vh; overflow-y: auto; font-size: 0.85rem; }
+    .region-list .badge { cursor: pointer; }
+    #scaleStatus { font-size: 0.85rem; color: #ccc; }
+    .tag-pill {
+        display: inline-block; background: #0d6efd; color: white;
+        padding: 0.15rem 0.5rem; border-radius: 999px; margin: 0.1rem;
+        font-size: 0.8rem;
+    }
+    .tag-pill .remove {
+        cursor: pointer; margin-left: 0.3rem; opacity: 0.7;
+    }
+    .tag-pill .remove:hover { opacity: 1; }
+</style>
+{% endblock %}
+
+{% block content %}
+<nav aria-label="breadcrumb">
+    <ol class="breadcrumb">
+        <li class="breadcrumb-item"><a href="{{ url_for('records') }}">Records</a></li>
+        <li class="breadcrumb-item"><a href="{{ url_for('record_detail', record_id=record.id) }}">{{ record.site }} {{ record.motif }}</a></li>
+        <li class="breadcrumb-item active">{{ 'Edit' if existing else 'New' }} Tracing</li>
+    </ol>
+</nav>
+
+<div class="row mb-2">
+    <div class="col-12 trace-toolbar d-flex flex-wrap align-items-center gap-2">
+        <div class="btn-group" role="group">
+            <button id="toolPencil"     class="btn btn-sm active"  title="Pencil (free draw)"><i class="bi bi-pencil"></i></button>
+            <button id="toolLine"       class="btn btn-sm"         title="Line / measure"><i class="bi bi-slash-lg"></i></button>
+            <button id="toolRect"       class="btn btn-sm"         title="Rectangle (taggable)"><i class="bi bi-bounding-box"></i></button>
+            <button id="toolPolygon"    class="btn btn-sm"         title="Polygon (taggable) — click to add points, double-click to close"><i class="bi bi-pentagon"></i></button>
+            <button id="toolSelect"     class="btn btn-sm"         title="Select / move / delete"><i class="bi bi-arrow-up-left"></i></button>
+        </div>
+
+        <span class="vr"></span>
+
+        <label for="colorPicker" class="m-0">Color</label>
+        <input type="color" id="colorPicker" value="#ff0000">
+
+        <label for="thicknessRange" class="m-0">Width</label>
+        <input type="range" id="thicknessRange" min="1" max="20" value="3">
+        <span id="thicknessValue" class="text-muted small">3</span>
+
+        <span class="vr"></span>
+
+        <button id="undoBtn" class="btn btn-sm" title="Undo"><i class="bi bi-arrow-counterclockwise"></i></button>
+        <button id="redoBtn" class="btn btn-sm" title="Redo"><i class="bi bi-arrow-clockwise"></i></button>
+        <button id="deleteBtn" class="btn btn-sm" title="Delete selected"><i class="bi bi-trash"></i></button>
+        <button id="clearBtn" class="btn btn-sm btn-outline-danger" title="Clear all">Clear</button>
+
+        <span class="vr"></span>
+
+        <button id="tagRegionBtn"  class="btn btn-sm" title="Tag selected region">🏷 Tag region</button>
+        <button id="setScaleBtn"   class="btn btn-sm" title="Set scale: draw a line, then declare its real-world length in cm">📏 Set scale</button>
+        <span id="scaleStatus">scale: not set</span>
+
+        <span class="ms-auto">
+            <a href="{{ url_for('record_detail', record_id=record.id) }}" class="btn btn-sm btn-outline-light">Cancel</a>
+            <button id="saveBtn" class="btn btn-sm btn-success"><i class="bi bi-save"></i> Save</button>
+        </span>
+    </div>
+</div>
+
+<div class="row g-2">
+    <div class="col-lg-9">
+        <div class="canvas-wrap">
+            <canvas id="traceCanvas"></canvas>
+        </div>
+    </div>
+    <div class="col-lg-3">
+        <div class="card">
+            <div class="card-header py-2">
+                <strong>Global tags</strong>
+                <small class="text-muted d-block">Type and Enter to add</small>
+            </div>
+            <div class="card-body py-2">
+                <div id="globalTagsContainer"></div>
+                <input type="text" id="globalTagInput" class="form-control form-control-sm mt-1" list="tagSuggestions" placeholder="add tag…">
+                <datalist id="tagSuggestions"></datalist>
+            </div>
+        </div>
+
+        <div class="card mt-2">
+            <div class="card-header py-2"><strong>Regions ({{ '0' }})</strong> <span id="regionsCount" class="badge bg-secondary float-end">0</span></div>
+            <div class="card-body py-2 region-list" id="regionList">
+                <p class="text-muted small mb-0">Draw a rectangle/polygon then click <em>Tag region</em>.</p>
+            </div>
+        </div>
+    </div>
+</div>
+
+<input type="hidden" id="bgImageUrl"
+       data-url="{{ image.image_path | image_url }}"
+       data-existing-json="{{ existing.fabric_json|tojson if existing and existing.fabric_json else '' }}"
+       data-existing-tags="{{ (existing.global_tags or [])|tojson if existing else '[]' }}"
+       data-existing-regions="{{ (existing.regions or [])|tojson if existing else '[]' }}"
+       data-existing-scale="{{ existing.scale_pixels_per_cm or '' }}"
+       data-save-url="{{ url_for('trace_edit', tracing_id=existing.id) if existing else url_for('trace_image', record_id=record.id, image_id=image.id) }}"
+       data-tags-api="{{ url_for('api_tracings_tags') }}">
+{% endblock %}
+
+{% block extra_scripts %}
+<script src="https://cdn.jsdelivr.net/npm/fabric@5.3.0/dist/fabric.min.js"></script>
+<script src="{{ url_for('static', filename='js/tracing_editor.js') }}"></script>
+{% endblock %}

@@ -63,3 +63,10 @@ class SearchForm(FlaskForm):
     """Form for searching records."""
     query = StringField('Search', validators=[Optional(), Length(max=200)])
     submit = SubmitField('Search')
+
+
+class TypeDescriptionForm(FlaskForm):
+    """Form for creating / editing a rock-art type description."""
+    type_name = StringField('Type name', validators=[DataRequired(), Length(max=100)])
+    description = TextAreaField('Description', validators=[Optional()])
+    submit = SubmitField('Save')

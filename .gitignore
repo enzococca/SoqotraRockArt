@@ -1,3 +1,4 @@
+
 # Python
 __pycache__/
 *.py[cod]
@@ -37,7 +38,6 @@ database_backups/
 
 # OS
 .DS_Store
-._*
 Thumbs.db
 
 # Uploads (don't commit large files)
@@ -60,3 +60,8 @@ static/basemaps/*.gpkg
 *.tmp
 *.bak
 *.swp
+
+# Local image copies and macOS metadata (production serves from Dropbox)
+static/original_images/
+static/thumbnails/
+._*

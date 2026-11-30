@@ -1,0 +1,45 @@
+# Local virtualenv (Railway builds its own)
+venv/
+.venv/
+env/
+
+# Python build artifacts
+__pycache__/
+*.pyc
+*.pyo
+
+# Local secrets
+.env
+.env.local
+
+# Local databases (production uses Postgres)
+*.db
+*.sqlite
+*.sqlite3
+*.backup.*
+
+# Logs
+*.log
+
+# Local uploads — production serves from Dropbox
+static/uploads/originals/
+static/uploads/thumbnails/
+static/uploads/
+static/original_images/
+static/thumbnails/
+static/basemaps/
+
+# IDE / OS junk
+.git/
+.idea/
+.vscode/
+.DS_Store
+._*
+*.swp
+*.swo
+*.tmp
+*.bak
+
+# Render-specific (we use Railway now)
+render.yaml
+build.sh
