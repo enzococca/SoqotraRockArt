@@ -83,6 +83,24 @@ _dropbox_link_cache = {}
 _cache_lock = Lock()
 
 
+_dropbox_client = None
+
+
+def _get_dropbox_client():
+    """Return a process-wide Dropbox client so the OAuth access token is
+    refreshed once and reused, instead of on every temporary-link request."""
+    global _dropbox_client
+    with _cache_lock:
+        if _dropbox_client is None:
+            import dropbox
+            _dropbox_client = dropbox.Dropbox(
+                oauth2_refresh_token=app.config['DROPBOX_REFRESH_TOKEN'],
+                app_key=app.config['DROPBOX_APP_KEY'],
+                app_secret=app.config['DROPBOX_APP_SECRET'],
+            )
+        return _dropbox_client
+
+
 def get_dropbox_temporary_link(dropbox_path):
     """
     Get a temporary link from Dropbox API with caching.
@@ -105,12 +123,7 @@ def get_dropbox_temporary_link(dropbox_path):
 
     # Generate new temporary link
     try:
-        import dropbox
-        dbx = dropbox.Dropbox(
-            oauth2_refresh_token=app.config['DROPBOX_REFRESH_TOKEN'],
-            app_key=app.config['DROPBOX_APP_KEY'],
-            app_secret=app.config['DROPBOX_APP_SECRET'],
-        )
+        dbx = _get_dropbox_client()
 
         # Get temporary link (valid for 4 hours)
         result = dbx.files_get_temporary_link(dropbox_path)
@@ -531,6 +544,22 @@ def map_view():
     return render_template('map.html', geojson=geojson, has_basemap=has_basemap)
 
 
+@app.route('/viewer/thumb/<int:image_id>')
+def viewer_thumb(image_id):
+    """Public redirect to an image thumbnail, limited to records the public
+    viewer already exposes (those with coordinates)."""
+    image = Image.query.get_or_404(image_id)
+    record = image.record
+    if record is None or record.latitude is None or record.longitude is None:
+        return ('Not found', 404)
+    url = get_image_url(image.thumbnail_path or image.image_path)
+    if not url:
+        return ('Not found', 404)
+    resp = redirect(str(url))
+    resp.headers['Cache-Control'] = 'public, max-age=3600'
+    return resp
+
+
 @app.route('/viewer')
 def public_viewer():
     """Public viewer accessible without login."""
@@ -544,7 +573,9 @@ def public_viewer():
     features = []
     for record in records:
         # Get first image thumbnail URL if exists
-        thumbnail_url = get_image_url(record.images[0].thumbnail_path) if record.images else None
+        # Lazy: the browser asks /viewer/thumb/<id> only when it shows the image,
+        # so rendering does not wait on one Dropbox API call per record
+        thumbnail_url = url_for('viewer_thumb', image_id=record.images[0].id) if record.images else None
 
         features.append({
             'type': 'Feature',
